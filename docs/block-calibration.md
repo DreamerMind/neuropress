@@ -277,5 +277,7 @@ than fitted. During a fit the calibration inputs and the cached float outputs
 stay on the forward device, so a step moves nothing; with long calibration
 sets on a small card, `GSQRefiner(..., cache_device="cpu")` holds them on the
 host instead. Each optimizer step draws one relaxed sample and runs `GSQConfig.batch_size`
-calibration batches with it. On CUDA the relaxation and the optimizer update are
+calibration batches with it; every batch weighs the same, including those of
+a short last step. The logits stay float32 (or float64): a Lion step of about
+1e-4 would round away in bf16 or f16, so `GSQConfig` refuses those. On CUDA the relaxation and the optimizer update are
 compiled into fused kernels, since they read every logit several times per step.

@@ -48,7 +48,7 @@ from .methods.gsq import (
     fit_gumbel_codes,
 )
 from .plan import F16_MIN_POSITIVE, QuantizationPlan, QuantizedWeight
-from .qscheme import ZpScaleScheme
+from .qscheme import QSchemeGroup, ZpScaleScheme
 
 LOGGER = logging.getLogger(__name__)
 
@@ -141,15 +141,26 @@ def _dense(assignment: Any) -> torch.Tensor:
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
-        scheme = assignment.scheme
-        if isinstance(scheme, ZpScaleScheme) and _stores_f16(assignment):
+        if _stores_f16(assignment):
             # as packed: the GPTQ grid may hold f32 scales the export rounds
-            scale = _stored_scale(scheme.scale, assignment)
-            assignment = replace(assignment, scheme=_with_scale(scheme, scale))
+            assignment = replace(assignment, scheme=_f16_scheme(assignment.scheme))
         return assignment.dequantize()
     if isinstance(assignment, QTensor):
         return assignment.decompress()
     return assignment
+
+
+def _f16_scheme(scheme: Any) -> Any:
+    """*scheme* with its scales (every panel's, for a mixed one) as f16 stores them."""
+    if isinstance(scheme, ZpScaleScheme):
+        return _with_scale(scheme, _f16(scheme.scale).to(scheme.scale.dtype))
+    if isinstance(scheme, QSchemeGroup):
+        panels = [
+            panel.model_copy(update={"qscheme": _f16_scheme(panel.qscheme)})
+            for panel in scheme.panels
+        ]
+        return scheme.model_copy(update={"panels": panels})
+    return scheme
 
 
 def _stores_f16(qw: QuantizedWeight) -> bool:
@@ -166,10 +177,17 @@ def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
     dtype = qw.scheme.scale.dtype
     if not _stores_f16(qw):
         return scale.to(dtype)
+    return _f16(scale).to(dtype)
+
+
+def _f16(scale: torch.Tensor) -> torch.Tensor:
+    """*scale* rounded to f16, an underflow lifted to the smallest positive f16.
+
+    The rule of the min-max estimator and the packer, so what GSQ judges is
+    what ships.
+    """
     rounded = scale.to(torch.float16)
-    tiny = torch.full_like(rounded, F16_MIN_POSITIVE)
-    rounded = torch.where(rounded == 0, torch.copysign(tiny, scale.half()), rounded)
-    return rounded.to(dtype)
+    return rounded.masked_fill(rounded == 0, F16_MIN_POSITIVE)
 
 
 def _placement(block: nn.Module) -> dict[str, torch.device]:
@@ -417,6 +435,11 @@ class GSQRefiner:
             target = targets[i].to(out.device)
             return (out.float() - target.float()).pow(2).mean()
 
+        # Both sides judged at the scales the export stores: the start is
+        # the GPTQ result as written, not its float32 masters.
+        for path, c in codes.items():
+            stored = _stored_scale(c.scale.data, plan.weight_assignments[path])
+            c.scale.data.copy_(stored)
         start = evaluate_codes(
             {p: c.initial() for p, c in codes.items()}, loss, len(batches)
         )

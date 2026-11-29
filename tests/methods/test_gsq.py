@@ -688,3 +688,104 @@ def test_a_non_finite_fit_is_never_kept(monkeypatch):
 def test_a_bare_string_of_targets_is_refused():
     with pytest.raises(ValueError, match="tuple of module paths"):
         GSQRefiner((GSQGroup("mlp.down_proj"),))
+
+
+def test_the_start_is_judged_at_the_stored_scales(monkeypatch):
+    import neuropress.gsq_refiner as gsq_refiner
+
+    made, judged = [], []
+    init = gsq_refiner.GumbelCodes.__init__
+    evaluate = gsq_refiner.evaluate_codes
+
+    def record(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        made.append(self)
+
+    def spy(weights, loss, n):
+        if not judged:  # the start: GPTQ codes at their scales
+            judged.append(made[0].scale.detach().clone())
+        return evaluate(weights, loss, n)
+
+    monkeypatch.setattr(gsq_refiner.GumbelCodes, "__init__", record)
+    monkeypatch.setattr(gsq_refiner, "evaluate_codes", spy)
+    refiner = GSQRefiner(
+        (GSQGroup(("attn.o",), objective="mix"),), GSQConfig(epochs=1, batch_size=2)
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(nbits=4, transform="q4_0"), stages=(STAGES[0],), refiner=refiner
+    )
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    (scale,) = judged
+    torch.testing.assert_close(scale, scale.half().float(), rtol=0, atol=0)
+
+
+def test_mixed_panel_neighbours_get_f16_scales():
+    from neuropress.gsq_refiner import _f16_scheme
+    from neuropress.qscheme import QSchemeGroup, ZpScaleScheme
+    from neuropress.qscheme.group import PanelSpec, TensorSlice
+
+    def scheme(cols):
+        return ZpScaleScheme(
+            zero_point=torch.zeros(4, 1, 1, 1),
+            scale=torch.full((4, 1, 1, 1), 0.1234567),
+            nbits=4,
+            calibration_data_shape=[4, 1, 1, cols],
+            qscheme_data_shape=[4, 1, 1, 1],
+        )
+
+    group = QSchemeGroup(
+        panels=[
+            PanelSpec(region=TensorSlice(dim=1, start=0, end=32), qscheme=scheme(32)),
+            PanelSpec(region=TensorSlice(dim=1, start=32, end=64), qscheme=scheme(32)),
+        ]
+    )
+    for panel in _f16_scheme(group).panels:
+        scale = panel.qscheme.scale
+        assert scale.dtype == torch.float32
+        torch.testing.assert_close(scale, scale.half().float(), rtol=0, atol=0)
+        assert not torch.equal(scale, torch.full_like(scale, 0.1234567))
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"logits_dtype": torch.bfloat16},
+        {"logits_dtype": torch.float16},
+        {"lr_logits": 0.0},
+        {"lr_scales": -1e-5},
+        {"logit_scale": (0.0, 500.0)},
+        {"min_lr_ratio": 1.5},
+        {"weight_decay": -1.0},
+        {"betas": (0.9, 1.0)},
+    ],
+)
+def test_settings_that_cannot_fit_are_refused(settings):
+    with pytest.raises(ValueError):
+        GSQConfig(**settings)
+
+
+def test_a_short_last_step_weighs_its_items_like_the_others():
+    weight = torch.randn(4, 32)
+    levels, scale = _rtn(weight, 2, 32)
+    config = GSQConfig(epochs=1, batch_size=2)
+    codes = {"w": GumbelCodes(levels, scale, -2, 1, candidate_mode(4, config), config)}
+    weights_seen = []
+
+    def loss(weights, i):
+        out = weights["w"].sum() * 0 + 1.0
+        out.register_hook(lambda g: weights_seen.append(float(g)))
+        return out
+
+    fit_gumbel_codes(codes, loss, 3, config, generator=torch.Generator().manual_seed(0))
+    # the first call is the up-front objective probe; then three items at
+    # batch size 2, the third alone in the last step
+    assert len(weights_seen) == 4
+    assert len(set(weights_seen[1:])) == 1
+
+
+def test_an_underflowing_scale_is_lifted_as_the_packer_lifts_it():
+    from neuropress.gsq_refiner import _f16
+    from neuropress.plan import F16_MIN_POSITIVE
+
+    lifted = _f16(torch.tensor([1e-9, -1e-9]))
+    assert lifted.tolist() == [F16_MIN_POSITIVE, F16_MIN_POSITIVE]

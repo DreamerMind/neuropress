@@ -73,7 +73,8 @@ class GSQConfig:
         full_levels: Grids with at most this many levels use ``"full"``
             candidates, larger ones ``"shift"``.
         max_shift: Largest shift of the ``"shift"`` candidates.
-        logits_dtype: Storage dtype of the logits.
+        logits_dtype: Storage dtype of the logits, float32 or float64 (a Lion
+            step rounds away in bf16 or f16).
         seed: Seed of the initial logit noise, the Gumbel noise and the batch
             order.
     """
@@ -101,6 +102,20 @@ class GSQConfig:
             raise ValueError("temperatures must be positive")
         if self.max_shift < 1:
             raise ValueError("max_shift must be at least 1")
+        if self.lr_logits <= 0 or self.lr_scales < 0:
+            raise ValueError("lr_logits must be positive and lr_scales not negative")
+        if min(self.logit_scale) <= 0:
+            raise ValueError("logit scales must be positive")
+        if not 0 <= self.min_lr_ratio <= 1:
+            raise ValueError("min_lr_ratio must be in [0, 1]")
+        if self.weight_decay < 0 or not all(0 <= b < 1 for b in self.betas):
+            raise ValueError("weight_decay must be >= 0 and betas in [0, 1)")
+        if self.logits_dtype not in (torch.float32, torch.float64):
+            # Lion moves each logit by lr (1e-4) per step, below half the
+            # bf16/f16 spacing of typical logits: every step would round away.
+            raise ValueError(
+                f"logits_dtype must be float32 or float64, got {self.logits_dtype}"
+            )
 
 
 class Lion(torch.optim.Optimizer):
@@ -532,10 +547,11 @@ def fit_gumbel_codes(
             soft = {name: c.soft(tau, kappa, generator) for name, c in codes.items()}
             leaves = {name: w.detach().requires_grad_() for name, w in soft.items()}
             for i in items:
-                value = loss(leaves, i) / len(items)
+                # Every item weighs the same, a short last step included.
+                value = loss(leaves, i) / config.batch_size
                 if value.requires_grad:  # an item may reach none of the codes
                     value.backward()
-                epoch_loss = epoch_loss + value.detach().double() * len(items)
+                epoch_loss = epoch_loss + value.detach().double() * config.batch_size
             names = [n for n in soft if leaves[n].grad is not None]
             torch.autograd.backward(
                 [soft[n] for n in names], [leaves[n].grad for n in names]
