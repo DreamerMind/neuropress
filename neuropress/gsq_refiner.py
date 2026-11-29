@@ -47,10 +47,12 @@ from .methods.gsq import (
     evaluate_codes,
     fit_gumbel_codes,
 )
-from .plan import F16_MIN_POSITIVE, QuantizationPlan, QuantizedWeight
+from .plan import QuantizationPlan, QuantizedWeight
 from .qscheme import QSchemeGroup, ZpScaleScheme
 
 LOGGER = logging.getLogger(__name__)
+
+_F16_MAX = float(torch.finfo(torch.float16).max)
 
 
 @dataclass(frozen=True)
@@ -173,37 +175,49 @@ def _stores_f16(qw: QuantizedWeight) -> bool:
 
 
 def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
-    """*scale* as *qw*'s export stores it, in the scheme's dtype.
+    """*scale* as the plan should hold it for *qw*'s export, in the scheme's dtype.
 
-    Packed formats keep f16 scales; one that underflows is stored at the
-    smallest positive f16, as the min-max estimator does, never as zero.
+    Packed formats keep f16 scales, so a scale is rounded to f16, except one
+    that underflows: it keeps its value below the f16 range, so the packer
+    stores its group as zero, as it does for the estimator's own plans (the
+    group is judged at zero, see :func:`_shipped_scale`).
     """
     dtype = qw.scheme.scale.dtype
     if not _stores_f16(qw):
         return scale.to(dtype)
-    return _f16(scale).to(dtype)
-
-
-def _f16(scale: torch.Tensor) -> torch.Tensor:
-    """*scale* rounded to f16, an underflow lifted to the smallest positive f16.
-
-    The scale the packer and the min-max estimator store.
-    """
     rounded = scale.to(torch.float16)
-    return rounded.masked_fill(rounded == 0, F16_MIN_POSITIVE)
+    return torch.where(rounded == 0, scale, rounded.to(scale.dtype)).to(dtype)
 
 
-def _shipped_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
+def _shipped_scale(
+    scale: torch.Tensor, qw: QuantizedWeight, max_steps: int
+) -> torch.Tensor:
     """The scale that gives *qw*'s exported weights, for judging a fit.
 
     The packer stores the groups whose f16 scale underflows as exact zeros
-    (codes at the zero point), so they are judged at scale zero. A scale
-    beyond the f16 range becomes inf: the loss is not finite, so a fitted
-    one is never kept (the packer would refuse it).
+    (codes at the zero point), so they are judged at scale zero. It refuses
+    a scale beyond the f16 range, or one whose farthest level from the zero
+    point (*max_steps* away) would decode beyond it; such a scale becomes
+    inf, so the loss is not finite and a fit that needs it is never kept.
     """
     if not _stores_f16(qw):
         return scale.to(qw.scheme.scale.dtype)
-    return scale.to(torch.float16).to(qw.scheme.scale.dtype)
+    rounded = scale.to(torch.float16).float()
+    refused = ~torch.isfinite(rounded) | (rounded * max_steps > _F16_MAX)
+    return rounded.masked_fill(refused, math.inf).to(qw.scheme.scale.dtype)
+
+
+def _tied_paths(block: nn.Module, paths: Any) -> dict[str, str]:
+    """Each of *paths*, mapped to the first of them that shares its weight.
+
+    Estimators give a tied alias its target's plan entry; a functional call
+    takes one value per tied weight, and the fitted entry goes to every path.
+    """
+    first: dict[int, str] = {}
+    return {
+        path: first.setdefault(id(block.get_submodule(path).weight), path)
+        for path in paths
+    }
 
 
 def _placement(block: nn.Module) -> dict[str, torch.device]:
@@ -327,13 +341,27 @@ class GSQRefiner:
         """
         self._check_paths(block)
         planned = set(plan.weight_assignments)
+        tied = _tied_paths(block, plan.weight_assignments)
+        fitted_by: dict[str, tuple[str, ...]] = {}
         # Targets the estimator kept float stay float; the rest of the group
         # is still fitted around them.
         handled = planned | set(plan.kept_float)
         groups = []
         done = self._handled.setdefault(name, set())
         for group in self.groups:
-            targets = tuple(t for t in group.targets if t in planned)
+            # one target per tied weight: the first the group lists
+            by_weight: dict[str, str] = {}
+            for t in group.targets:
+                if t in planned:
+                    by_weight.setdefault(tied[t], t)
+            targets = tuple(by_weight.values())
+            for t in targets:
+                other = fitted_by.setdefault(tied[t], group.targets)
+                if other != group.targets:
+                    raise ValueError(
+                        f"GSQ groups {other} and {group.targets} share the tied "
+                        f"weight of {t}; put the tied paths in one group"
+                    )
             if set(group.targets) & handled:
                 # planned or kept float here; float members of a group are
                 # spread over stages only if all of them are float
@@ -362,7 +390,9 @@ class GSQRefiner:
             p.requires_grad_(False)
         try:
             for index, group in groups:
-                self._fit(block, plan, batches, teacher, group, device, name, index)
+                self._fit(
+                    block, plan, batches, teacher, group, device, name, index, tied
+                )
         finally:
             for p, flag in frozen.items():
                 p.requires_grad_(flag)
@@ -387,12 +417,22 @@ class GSQRefiner:
             )
 
     def _fixed_weights(
-        self, block: nn.Module, plan: QuantizationPlan, exclude: set[str], device
+        self,
+        block: nn.Module,
+        plan: QuantizationPlan,
+        exclude: set[str],
+        device,
+        tied: Mapping[str, str],
     ) -> dict[str, torch.Tensor]:
-        """Planned weights outside *exclude*, as the adapter will install them."""
+        """Planned weights outside *exclude*, as the adapter will install them.
+
+        One value per tied weight (under its first path); a weight tied to an
+        excluded path is excluded too.
+        """
+        excluded = {tied[p] for p in exclude}
         fixed = {}
         for path, qw in plan.weight_assignments.items():
-            if path in exclude:
+            if tied[path] in excluded or tied[path] != path:
                 continue
             weight = block.get_submodule(path).weight
             dense = _dense(qw)
@@ -401,7 +441,9 @@ class GSQRefiner:
             )
         return fixed
 
-    def _fit(self, block, plan, batches, teacher, group, device, name, index) -> None:
+    def _fit(
+        self, block, plan, batches, teacher, group, device, name, index, tied
+    ) -> None:
         # distinct noise per block and group (index in self.groups, so groups
         # of different stages differ too), reproducible across processes
         offset = zlib.crc32(name.encode()) % (1 << 30) + index
@@ -427,7 +469,7 @@ class GSQRefiner:
         dtypes = {
             path: block.get_submodule(path).weight.dtype for path in group.targets
         }
-        fixed = self._fixed_weights(block, plan, set(group.targets), device)
+        fixed = self._fixed_weights(block, plan, set(group.targets), device, tied)
 
         cache = self.cache_device or device
         # Inputs wait where the targets wait, so a step moves nothing when
@@ -461,7 +503,11 @@ class GSQRefiner:
         def shipped(levels: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
             return {
                 p: levels[p].float()
-                * c._expand(_shipped_scale(c.scale.data, plan.weight_assignments[p]))
+                * c._expand(
+                    _shipped_scale(
+                        c.scale.data, plan.weight_assignments[p], max(-c.qmin, c.qmax)
+                    )
+                )
                 for p, c in codes.items()
             }
 
@@ -483,7 +529,7 @@ class GSQRefiner:
         final = evaluate_codes(
             shipped({p: c.hard_levels() for p, c in codes.items()}), loss, len(batches)
         )
-        # Written as stored: f16, an underflow lifted to the smallest f16.
+        # Written as stored: f16, an underflow below the f16 range.
         for path, c in codes.items():
             c.scale.data.copy_(
                 _stored_scale(c.scale.data, plan.weight_assignments[path])
@@ -515,6 +561,10 @@ class GSQRefiner:
         )
         if kept:
             for path, c in codes.items():
-                plan.weight_assignments[path] = _write_back(
+                fitted = _write_back(
                     plan.weight_assignments[path], c, zero_points[path]
                 )
+                # every path of a tied weight, so the adapter keeps the tie
+                for alias, first in tied.items():
+                    if first == tied[path]:
+                        plan.weight_assignments[alias] = fitted

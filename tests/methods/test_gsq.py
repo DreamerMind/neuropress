@@ -239,8 +239,8 @@ def test_planned_weights_outside_groups_are_used_quantized():
     calls = []
     original = refiner._fixed_weights
 
-    def spy(block, plan, exclude, device):
-        fixed = original(block, plan, exclude, device)
+    def spy(block, plan, exclude, device, tied):
+        fixed = original(block, plan, exclude, device, tied)
         calls.append(set(fixed))
         return fixed
 
@@ -615,21 +615,20 @@ def test_a_failed_block_run_does_not_leave_its_groups_planned(monkeypatch):
         list(runner.run([("b", _Block().eval())], _batches(2)))
 
 
-def test_scales_are_judged_as_a_packed_export_stores_them():
+class _Packed:
+    destination = "q4_0"
+    scheme = type("S", (), {"scale": torch.ones(1)})()
+
+
+def test_scales_are_written_as_a_packed_export_stores_them():
     from neuropress.gsq_refiner import _stored_scale
-    from neuropress.plan import F16_MIN_POSITIVE
 
-    class Packed:
-        destination = "q4_0"
-        scheme = type("S", (), {"scale": torch.ones(1)})()
-
-    class Plain(Packed):
+    class Plain(_Packed):
         destination = None
 
     scale = torch.tensor([1e-9, 0.1234567, 3.0])
-    stored = _stored_scale(scale, Packed())
+    stored = _stored_scale(scale, _Packed())
     assert stored.dtype == torch.float32
-    assert stored[0] == torch.tensor(F16_MIN_POSITIVE, dtype=torch.float16).float()
     torch.testing.assert_close(stored[1:], scale[1:].half().float(), rtol=0, atol=0)
     torch.testing.assert_close(_stored_scale(scale, Plain()), scale)
 
@@ -787,24 +786,22 @@ def test_a_short_last_step_weighs_its_items_like_the_others():
     assert len(set(weights_seen[1:])) == 1
 
 
-def test_an_underflowing_scale_is_lifted_as_the_packer_lifts_it():
-    from neuropress.gsq_refiner import _f16
-    from neuropress.plan import F16_MIN_POSITIVE
+def test_an_underflowing_scale_is_written_so_the_packer_zeroes_its_group():
+    from neuropress.gsq_refiner import _stored_scale
+    from neuropress.transforms.weight_only import _f16_block_scales
 
-    lifted = _f16(torch.tensor([1e-9, -1e-9]))
-    assert lifted.tolist() == [F16_MIN_POSITIVE, F16_MIN_POSITIVE]
+    stored = _stored_scale(torch.tensor([1e-9, 0.25]), _Packed())
+    # judged at zero (see below), so the export must store the group as zero
+    _, zeroed = _f16_block_scales(stored, 1, "w", 8.0)
+    assert zeroed.flatten().tolist() == [True, False]
 
 
 def test_groups_the_packer_stores_as_zero_are_judged_as_zero():
     from neuropress.gsq_refiner import _f16_scheme, _shipped_scale
     from neuropress.qscheme import ZpScaleScheme
 
-    class Packed:
-        destination = "q4_0"
-        scheme = type("S", (), {"scale": torch.ones(1)})()
-
     scale = torch.tensor([1e-9, 0.25, 1e6])
-    shipped = _shipped_scale(scale, Packed())
+    shipped = _shipped_scale(scale, _Packed(), 8)
     assert shipped[0] == 0 and shipped[1] == 0.25 and torch.isinf(shipped[2])
     scheme = ZpScaleScheme(
         zero_point=torch.zeros(2, 1, 1, 1),
@@ -887,3 +884,92 @@ def test_a_refiner_without_a_stable_repr_is_refused_for_checkpoints(tmp_path):
         _recipe(), stages=STAGES, refiner=Named(), checkpoint_dir=tmp_path, run_id="t"
     )
     list(runner.run([("b", _Block().eval())], _batches(2)))
+
+
+def _tied_block():
+    b = _Block().eval()
+    b.alias = nn.Linear(64, 128, bias=False)
+    b.alias.weight = b.up.weight
+    return b
+
+
+TIED_STAGES = (("attn.v", "attn.o", "up", "alias", "down"),)
+
+
+@pytest.mark.parametrize("target", ["up", "alias", None])
+def test_a_tied_pair_in_a_stage_is_fitted_and_stays_tied(target):
+    groups = (
+        (GSQGroup(("attn.v", "attn.o"), objective="mix"),)
+        if target is None
+        else (GSQGroup((target, "down")),)
+    )
+    refiner = GSQRefiner(groups, GSQConfig(epochs=1, batch_size=2), keep_better=False)
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=TIED_STAGES, refiner=refiner
+    )
+    plans = []
+    refine = refiner.refine
+
+    def spy(block, plan, *args, **kwargs):
+        refine(block, plan, *args, **kwargs)
+        plans.append(dict(plan.weight_assignments))
+
+    refiner.refine = spy
+    (result,) = runner.run([("b", _tied_block())], _batches(2))
+    assert refiner.history[0]["kept"] is True
+    (plan,) = plans
+    assert plan["alias"] is plan["up"]
+    assert result.model.alias.weight is result.model.up.weight
+
+
+def test_groups_sharing_a_tied_weight_are_refused():
+    refiner = GSQRefiner(
+        (GSQGroup(("up",)), GSQGroup(("alias", "down"))), GSQConfig(epochs=1)
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=TIED_STAGES, refiner=refiner
+    )
+    with pytest.raises(ValueError, match="share the tied weight"):
+        list(runner.run([("b", _tied_block())], _batches(2)))
+
+
+def test_aliases_of_targets_in_no_stage_are_kept_float():
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=(("attn.v", "attn.o", "down"),)
+    )
+    (result,) = runner.run([("b", _tied_block())], _batches(2))
+    assert set(result.kept_float) == {"up", "alias"}
+
+
+def test_a_scale_decoding_beyond_f16_is_judged_as_the_packer_refuses_it():
+    from neuropress.gsq_refiner import _shipped_scale
+    from neuropress.transforms.weight_only import _f16_block_scales
+
+    shipped = _shipped_scale(torch.tensor([8000.0, 9000.0]), _Packed(), 8)
+    assert torch.isfinite(shipped[0]) and torch.isinf(shipped[1])
+    _f16_block_scales(torch.tensor([8000.0]), 1, "w", 8.0)
+    with pytest.raises(Exception, match="outside the f16 range"):
+        _f16_block_scales(torch.tensor([9000.0]), 1, "w", 8.0)
+
+
+def test_a_zero_starting_scale_stays_zero():
+    levels = torch.zeros(2, 32, dtype=torch.int32)
+    scale = torch.tensor([[0.0], [0.5]])
+    config = GSQConfig()
+    codes = GumbelCodes(levels, scale, -2, 1, candidate_mode(4, config), config)
+    with torch.no_grad():
+        codes.scale.fill_(0.3)
+    codes.clamp_scale()
+    assert codes.scale.flatten().tolist() == [0.0, pytest.approx(0.3)]
+
+
+def test_the_plan_is_kept_when_the_refiner_raises():
+    model = nn.Sequential(nn.Linear(64, 32, bias=False)).eval()
+
+    def refine(plan):
+        raise RuntimeError("refiner failed")
+
+    pipeline = QuantizationPipeline(_recipe().build())
+    with pytest.raises(RuntimeError, match="refiner failed"):
+        pipeline.run(model, [torch.randn(1, 8, 64)], refine_plan=refine)
+    assert set(pipeline.last_plan.weight_assignments) == {"0"}

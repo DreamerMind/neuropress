@@ -275,9 +275,13 @@ lower its objective on the calibration batches keeps its starting codes
 (`keep_better=True`), unless the starting loss is not finite and the fitted
 one is; a fit whose loss is not finite is never kept, even with
 `keep_better=False`. Losses are measured with the scales the export stores:
-packed formats keep f16 scales, so fitted scales are rounded to f16 (an
-underflow becomes the smallest positive f16, never zero). `refiner.history`
-records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and
+packed formats keep f16 scales, so fitted scales are rounded to f16. A group
+whose f16 scale underflows is judged as zero, as the packer stores it, and a
+scale whose largest level would decode beyond the f16 range makes the loss
+infinite, as the packer refuses it. A group whose starting scale is zero keeps
+it. A tied weight is fitted once, and the fitted codes go to every path that
+shares it, so the tie holds; two groups that share a tied weight are refused.
+`refiner.history` records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and
 the targets must have 2-D weights (linears); either mistake is refused rather
 than fitted. During a fit the calibration inputs and the cached float outputs
 stay on the forward device, so a step moves nothing; with long calibration
@@ -285,5 +289,7 @@ sets on a small card, `GSQRefiner(..., cache_device="cpu")` holds them on the
 host instead. Each optimizer step draws one relaxed sample and runs `GSQConfig.batch_size`
 calibration batches with it; every batch weighs the same, including those of
 a short last step. The logits stay float32 (or float64): a Lion step of about
-1e-4 would round away in bf16 or f16, so `GSQConfig` refuses those. On CUDA the relaxation and the optimizer update are
+1e-4 would round away in bf16 or f16, so `GSQConfig` refuses those. float64
+covers the stored logits and their Lion update only; the relaxed sample is
+computed in float32. On CUDA the relaxation and the optimizer update are
 compiled into fused kernels, since they read every logit several times per step.

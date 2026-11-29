@@ -74,7 +74,9 @@ class GSQConfig:
             candidates, larger ones ``"shift"``.
         max_shift: Largest shift of the ``"shift"`` candidates.
         logits_dtype: Storage dtype of the logits, float32 or float64 (a Lion
-            step rounds away in bf16 or f16).
+            step rounds away in bf16 or f16). float64 keeps the logits and
+            their Lion update in float64; the relaxation still computes in
+            float32.
         seed: Seed of the initial logit noise, the Gumbel noise and the batch
             order.
     """
@@ -355,20 +357,20 @@ class GumbelCodes(nn.Module):
         self.logits = nn.Parameter(logits.to(config.logits_dtype))
         self.scale = nn.Parameter(scale.detach().float().clone())
         # Lion moves scales by fixed steps, which can cross zero; a scale
-        # keeps its starting sign and at least 1e-3 of its starting size.
+        # keeps its starting sign and at least 1e-3 of its starting size. A
+        # scale that starts at zero (an all-zero group) stays at zero.
         self.register_buffer("scale_floor", self.scale.detach() * 1e-3)
 
     @torch.no_grad()
     def clamp_scale(self) -> None:
         """Keep each scale on its starting side of zero, away from it."""
         floor = self.scale_floor
-        self.scale.copy_(
-            torch.where(
-                floor >= 0,
-                torch.maximum(self.scale, floor),
-                torch.minimum(self.scale, floor),
-            )
+        side = torch.where(
+            floor >= 0,
+            torch.maximum(self.scale, floor),
+            torch.minimum(self.scale, floor),
         )
+        self.scale.copy_(torch.where(floor == 0, torch.zeros_like(side), side))
 
     def _valid(self, shifts: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
         target = levels.float()[None] + shifts[:, None, None]

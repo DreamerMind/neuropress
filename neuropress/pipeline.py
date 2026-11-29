@@ -202,6 +202,8 @@ class QuantizationPipeline:
                         f"Stage targets not handled by estimator: {target_paths - assigned}"
                     )
 
+            # Set first, so a refiner that raises leaves this run's plan here.
+            self.last_plan = plan
             if refine_plan is not None:
                 # The statistics are spent; free them before the refiner
                 # takes its own memory.
@@ -210,7 +212,6 @@ class QuantizationPipeline:
 
             # -- Step 6: Adapt model (weight assignment + manifest + lowering) -------
             LOGGER.info("Step 6: Adapting model structure")
-            self.last_plan = plan
             self.recipe.adapter.apply(model, plan)
 
             from .t2n.model_io import attach_manifest

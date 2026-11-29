@@ -399,10 +399,11 @@ class BlockQuantizationPipeline:
                 "stages list the target modules themselves (mlp.down_proj, "
                 "not mlp), as paths of the block"
             )
+        # With their aliases, as an estimator records a kept-float target.
         outside = {
-            target: "in no explicit stage"
-            for target in targets
-            if target not in covered
+            path: "in no explicit stage"
+            for path in [*targets, *(a for a, t in aliases.items() if t in targets)]
+            if path not in covered
         }
         if outside:
             LOGGER.warning(
