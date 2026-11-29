@@ -973,3 +973,56 @@ def test_the_plan_is_kept_when_the_refiner_raises():
     with pytest.raises(RuntimeError, match="refiner failed"):
         pipeline.run(model, [torch.randn(1, 8, 64)], refine_plan=refine)
     assert set(pipeline.last_plan.weight_assignments) == {"0"}
+
+
+def _scheme(rows, cols, scale, groups=1):
+    from neuropress.qscheme import ZpScaleScheme
+
+    return ZpScaleScheme(
+        zero_point=torch.full((rows, 1, groups, 1), 8.0),
+        scale=torch.full((rows, 1, groups, 1), scale),
+        nbits=4,
+        calibration_data_shape=[rows, 1, groups, cols // groups],
+        qscheme_data_shape=[rows, 1, groups, 1],
+    )
+
+
+def test_a_scheme_without_per_row_scales_is_refused():
+    from neuropress.plan import QuantizedWeight
+
+    class PerTensor(GSQRefiner):
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            qw = plan.weight_assignments["attn.o"]
+            plan.weight_assignments["attn.o"] = QuantizedWeight(
+                codes=torch.full((1, 64 * 64), 8, dtype=torch.uint8),
+                scheme=_scheme(1, 64 * 64, 0.01),
+                dtype=qw.dtype,
+                destination=qw.destination,
+            )
+            super().refine(block, plan, batches, teacher, device=device, name=name)
+
+    refiner = PerTensor((GSQGroup(("attn.o",), objective="mix"),), GSQConfig(epochs=1))
+    runner = BlockQuantizationPipeline(_recipe(), stages=(STAGES[0],), refiner=refiner)
+    with pytest.raises(ValueError, match="scales per row"):
+        list(runner.run([("b", _Block().eval())], _batches(2)))
+
+
+def test_a_neighbour_the_packer_refuses_is_judged_as_installed():
+    from neuropress.gsq_refiner import _dense
+    from neuropress.plan import QuantizedWeight
+
+    codes = torch.full((4, 32), 9, dtype=torch.uint8)
+    refused = QuantizedWeight(codes, _scheme(4, 32, 7e4), torch.float32, "q4_0")
+    dense = _dense(refused)
+    assert torch.isfinite(dense).all()
+    torch.testing.assert_close(dense, refused.dequantize(), rtol=0, atol=0)
+    stored = QuantizedWeight(codes, _scheme(4, 32, 0.1234567), torch.float32, "q4_0")
+    torch.testing.assert_close(
+        _dense(stored), torch.full((4, 32), 0.1234567).half().float(), rtol=0, atol=0
+    )
+
+
+def test_a_negative_scale_is_judged_as_the_packer_refuses_it():
+    from neuropress.gsq_refiner import _shipped_scale
+
+    assert torch.isinf(_shipped_scale(torch.tensor([-0.25]), _Packed(), 8)).all()

@@ -227,7 +227,8 @@ fitted in the current process. It receives the block
 student input batches, a callable returning the frozen float block, and the
 forward device, and edits the plan in place. The adapter then applies the
 edited plan as usual, so the storage format does not change. A refiner needs
-`input_source="sequential"`; its `repr` is part of the checkpoint fingerprint.
+`input_source="sequential"`; its fingerprint (see above) is part of the
+checkpoint's.
 `QuantizationPipeline.run(refine_plan=...)` is the same hook for one pipeline
 run.
 
@@ -278,8 +279,12 @@ one is; a fit whose loss is not finite is never kept, even with
 packed formats keep f16 scales, so fitted scales are rounded to f16. A group
 whose f16 scale underflows is judged as zero, as the packer stores it, and a
 scale whose largest level would decode beyond the f16 range makes the loss
-infinite, as the packer refuses it. A group whose starting scale is zero keeps
-it. A tied weight is fitted once, and the fitted codes go to every path that
+infinite, as the packer refuses it (so does a negative scale). A neighbour the
+packer refuses is judged at full precision, as the adapter then keeps it float.
+GPTQ codes the packer refuses for a target are judged infinite, so any finite
+fit replaces them, quantizing a layer the export would have kept float. A
+group whose starting scale is zero keeps it. GSQ needs one scale per weight
+row and group; a per-tensor scheme is refused. A tied weight is fitted once, and the fitted codes go to every path that
 shares it, so the tie holds; two groups that share a tied weight are refused.
 `refiner.history` records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and
 the targets must have 2-D weights (linears); either mistake is refused rather

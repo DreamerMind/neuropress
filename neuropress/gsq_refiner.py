@@ -143,8 +143,10 @@ def _dense(assignment: Any) -> torch.Tensor:
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
-        if _stores_f16(assignment):
-            # as packed: the GPTQ grid may hold f32 scales the export rounds
+        # As packed: the GPTQ grid may hold f32 scales the export rounds. A
+        # scheme the packer refuses is installed at full precision instead
+        # (the adapter keeps it float), so it is judged that way.
+        if _stores_f16(assignment) and _packable(assignment.scheme):
             assignment = replace(assignment, scheme=_f16_scheme(assignment.scheme))
         return assignment.dequantize()
     if isinstance(assignment, QTensor):
@@ -169,6 +171,24 @@ def _f16_scheme(scheme: Any) -> Any:
     return scheme
 
 
+def _packable(scheme: Any) -> bool:
+    """Whether the packer stores *scheme* (every panel's, for a mixed one).
+
+    It refuses scales that are negative or beyond the f16 range, and those
+    whose farthest code from the zero point would decode beyond it.
+    """
+    if isinstance(scheme, ZpScaleScheme):
+        scale = scheme.scale.to(torch.float16).float()
+        zero = scheme.zero_point.float()
+        steps = torch.maximum(zero.abs(), (scheme.maxq - zero).abs())
+        return bool(
+            (torch.isfinite(scale) & (scale >= 0) & (scale * steps <= _F16_MAX)).all()
+        )
+    if isinstance(scheme, QSchemeGroup):
+        return all(_packable(panel.qscheme) for panel in scheme.panels)
+    return True
+
+
 def _stores_f16(qw: QuantizedWeight) -> bool:
     """Whether *qw*'s destination stores f16 scales (every packed format)."""
     return isinstance(qw.destination, str) and qw.destination != "identity"
@@ -179,8 +199,9 @@ def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
 
     Packed formats keep f16 scales, so a scale is rounded to f16, except one
     that underflows: it keeps its value below the f16 range, so the packer
-    stores its group as zero, as it does for the estimator's own plans (the
-    group is judged at zero, see :func:`_shipped_scale`).
+    stores its group as zero, as it does for GPTQ plans (the group is judged
+    at zero, see :func:`_shipped_scale`). The min-max estimator lifts such
+    scales to the smallest f16 itself; GSQ refines GPTQ codes.
     """
     dtype = qw.scheme.scale.dtype
     if not _stores_f16(qw):
@@ -196,14 +217,17 @@ def _shipped_scale(
 
     The packer stores the groups whose f16 scale underflows as exact zeros
     (codes at the zero point), so they are judged at scale zero. It refuses
-    a scale beyond the f16 range, or one whose farthest level from the zero
-    point (*max_steps* away) would decode beyond it; such a scale becomes
-    inf, so the loss is not finite and a fit that needs it is never kept.
+    a negative scale, one beyond the f16 range, or one whose farthest level
+    from the zero point (*max_steps* away) would decode beyond it; such a
+    scale becomes inf, so the loss is not finite and a fit that needs it is
+    never kept.
     """
     if not _stores_f16(qw):
         return scale.to(qw.scheme.scale.dtype)
     rounded = scale.to(torch.float16).float()
-    refused = ~torch.isfinite(rounded) | (rounded * max_steps > _F16_MAX)
+    refused = (
+        ~torch.isfinite(rounded) | (rounded < 0) | (rounded * max_steps > _F16_MAX)
+    )
     return rounded.masked_fill(refused, math.inf).to(qw.scheme.scale.dtype)
 
 
@@ -461,6 +485,13 @@ class GSQRefiner:
                     f"{tuple(block.get_submodule(path).weight.shape)}"
                 )
             levels, scale, qmin, qmax, zp = _scalar_parts(qw.on_scheme_device())
+            shape = tuple(block.get_submodule(path).weight.shape)
+            if tuple(levels.shape) != shape:
+                raise ValueError(
+                    f"GSQ needs scales per row of the weight; {path} has a "
+                    f"{list(qw.scheme.calibration_data_shape)} scheme for a "
+                    f"{list(shape)} weight"
+                )
             mode = candidate_mode(qmax - qmin + 1, config)
             codes[path] = GumbelCodes(
                 levels.to(device), scale.to(device), qmin, qmax, mode, config, generator
