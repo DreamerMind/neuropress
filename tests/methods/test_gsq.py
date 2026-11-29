@@ -613,3 +613,78 @@ def test_a_failed_block_run_does_not_leave_its_groups_planned(monkeypatch):
     runner = BlockQuantizationPipeline(_recipe(), stages=(STAGES[0],), refiner=refiner)
     with pytest.raises(ValueError, match="no stage planned"):
         list(runner.run([("b", _Block().eval())], _batches(2)))
+
+
+def test_scales_are_judged_as_a_packed_export_stores_them():
+    from neuropress.gsq_refiner import _stored_scale
+    from neuropress.plan import F16_MIN_POSITIVE
+
+    class Packed:
+        destination = "q4_0"
+        scheme = type("S", (), {"scale": torch.ones(1)})()
+
+    class Plain(Packed):
+        destination = None
+
+    scale = torch.tensor([1e-9, 0.1234567, 3.0])
+    stored = _stored_scale(scale, Packed())
+    assert stored.dtype == torch.float32
+    assert stored[0] == torch.tensor(F16_MIN_POSITIVE, dtype=torch.float16).float()
+    torch.testing.assert_close(stored[1:], scale[1:].half().float(), rtol=0, atol=0)
+    torch.testing.assert_close(_stored_scale(scale, Plain()), scale)
+
+
+def test_a_packed_plan_is_refined_with_f16_scales():
+    written = {}
+
+    class Spy(GSQRefiner):
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            super().refine(block, plan, batches, teacher, device=device, name=name)
+            written.update(plan.weight_assignments)
+
+    refiner = Spy(
+        (GSQGroup(("attn.o",), objective="mix"),),
+        GSQConfig(epochs=1, batch_size=2),
+        keep_better=False,
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(nbits=4, transform="q4_0"), stages=(STAGES[0],), refiner=refiner
+    )
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    scale = written["attn.o"].scheme.scale
+    torch.testing.assert_close(scale, scale.half().to(scale.dtype), rtol=0, atol=0)
+
+
+def test_a_group_kept_float_across_stages_is_not_refused():
+    class AllFloat(GSQRefiner):
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            for path in ("attn.o", "up"):
+                if path in plan.weight_assignments:
+                    del plan.weight_assignments[path]
+                    plan.kept_float[path] = "test"
+            super().refine(block, plan, batches, teacher, device=device, name=name)
+
+    refiner = AllFloat((GSQGroup(("attn.o", "up")),), GSQConfig(epochs=1))
+    runner = BlockQuantizationPipeline(_recipe(), stages=STAGES, refiner=refiner)
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    assert refiner.history == []
+
+
+def test_a_non_finite_fit_is_never_kept(monkeypatch):
+    import neuropress.gsq_refiner as gsq_refiner
+
+    losses = iter([1.0, float("nan")])
+    monkeypatch.setattr(gsq_refiner, "evaluate_codes", lambda *a, **k: next(losses))
+    refiner = GSQRefiner(
+        (GSQGroup(("attn.v", "attn.o"), objective="mix"),),
+        GSQConfig(epochs=1, batch_size=2),
+        keep_better=False,
+    )
+    runner = BlockQuantizationPipeline(_recipe(), stages=(STAGES[0],), refiner=refiner)
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    assert refiner.history[0]["kept"] is False
+
+
+def test_a_bare_string_of_targets_is_refused():
+    with pytest.raises(ValueError, match="tuple of module paths"):
+        GSQRefiner((GSQGroup("mlp.down_proj"),))

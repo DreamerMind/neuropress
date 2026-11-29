@@ -267,8 +267,11 @@ install them (dequantized, or decompressed for VQ and trellis plans) while `v` a
 output with the quantized attention in place. A group whose fitted codes do not
 lower its objective on the calibration batches keeps its starting codes
 (`keep_better=True`), unless the starting loss is not finite and the fitted
-one is; `refiner.history` records the loss before and after each
-fit. A group's objective must be downstream of every one of its targets, and
+one is; a fit whose loss is not finite is never kept, even with
+`keep_better=False`. Losses are measured with the scales the export stores:
+packed formats keep f16 scales, so fitted scales are rounded to f16 (an
+underflow becomes the smallest positive f16, never zero). `refiner.history`
+records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and
 the targets must have 2-D weights (linears); either mistake is refused rather
 than fitted. During a fit the calibration inputs and the cached float outputs
 stay on the forward device, so a step moves nothing; with long calibration

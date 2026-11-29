@@ -47,7 +47,7 @@ from .methods.gsq import (
     evaluate_codes,
     fit_gumbel_codes,
 )
-from .plan import QuantizationPlan, QuantizedWeight
+from .plan import F16_MIN_POSITIVE, QuantizationPlan, QuantizedWeight
 from .qscheme import ZpScaleScheme
 
 LOGGER = logging.getLogger(__name__)
@@ -141,10 +141,35 @@ def _dense(assignment: Any) -> torch.Tensor:
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
+        scheme = assignment.scheme
+        if isinstance(scheme, ZpScaleScheme) and _stores_f16(assignment):
+            # as packed: the GPTQ grid may hold f32 scales the export rounds
+            scale = _stored_scale(scheme.scale, assignment)
+            assignment = replace(assignment, scheme=_with_scale(scheme, scale))
         return assignment.dequantize()
     if isinstance(assignment, QTensor):
         return assignment.decompress()
     return assignment
+
+
+def _stores_f16(qw: QuantizedWeight) -> bool:
+    """Whether *qw*'s destination stores f16 scales (every packed format)."""
+    return isinstance(qw.destination, str) and qw.destination != "identity"
+
+
+def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
+    """*scale* as *qw*'s export stores it, in the scheme's dtype.
+
+    Packed formats keep f16 scales; one that underflows is stored at the
+    smallest positive f16, as the min-max estimator does, never as zero.
+    """
+    dtype = qw.scheme.scale.dtype
+    if not _stores_f16(qw):
+        return scale.to(dtype)
+    rounded = scale.to(torch.float16)
+    tiny = torch.full_like(rounded, F16_MIN_POSITIVE)
+    rounded = torch.where(rounded == 0, torch.copysign(tiny, scale.half()), rounded)
+    return rounded.to(dtype)
 
 
 def _placement(block: nn.Module) -> dict[str, torch.device]:
@@ -173,14 +198,19 @@ def _write_back(qw: QuantizedWeight, codes: GumbelCodes, zp: int) -> QuantizedWe
     assert isinstance(scheme, ZpScaleScheme)
     new_codes = (codes.hard_levels() + zp).to(torch.uint8).reshape(qw.codes.shape)
     scale = codes.scale.detach().reshape(scheme.scale.shape)
-    new_scheme = ZpScaleScheme(
+    new_scheme = _with_scale(scheme, scale)
+    return replace(qw, codes=new_codes.to(qw.codes.device), scheme=new_scheme)
+
+
+def _with_scale(scheme: ZpScaleScheme, scale: torch.Tensor) -> ZpScaleScheme:
+    """*scheme* with *scale*, on the scheme's device and in its dtype."""
+    return ZpScaleScheme(
         zero_point=scheme.zero_point,
         scale=scale.to(device=scheme.scale.device, dtype=scheme.scale.dtype),
         nbits=scheme.nbits,
         calibration_data_shape=list(scheme.calibration_data_shape),
         qscheme_data_shape=list(scheme.qscheme_data_shape),
     )
-    return replace(qw, codes=new_codes.to(qw.codes.device), scheme=new_scheme)
 
 
 @dataclass
@@ -220,6 +250,11 @@ class GSQRefiner:
     def __post_init__(self) -> None:
         seen: set[str] = set()
         for group in self.groups:
+            if isinstance(group.targets, str):
+                raise ValueError(
+                    "GSQGroup targets is a tuple of module paths "
+                    f"(GSQGroup(({group.targets!r},))), not a path"
+                )
             if not group.targets or seen & set(group.targets):
                 raise ValueError("GSQ groups need distinct, nonempty targets")
             seen.update(group.targets)
@@ -261,11 +296,12 @@ class GSQRefiner:
         done = self._handled.setdefault(name, set())
         for group in self.groups:
             targets = tuple(t for t in group.targets if t in planned)
-            if set(group.targets) <= set(plan.kept_float):
-                done.add(self.groups.index(group))  # all float: nothing to fit
+            if set(group.targets) & handled:
+                # planned or kept float here; float members of a group are
+                # spread over stages only if all of them are float
+                done.add(self.groups.index(group))
             if not targets:
                 continue
-            done.add(self.groups.index(group))
             if not set(group.targets) <= handled:
                 raise ValueError(
                     f"a GSQ group spans pipeline stages, or has a target in no "
@@ -393,10 +429,11 @@ class GSQRefiner:
             generator=generator,
             log=lambda line: LOGGER.info("GSQ %s: %s", label, line),
         )
-        # Judge the scales the plan will store, not their float32 masters.
+        # Judge the scales the export will store, not their float32 masters.
         for path, c in codes.items():
-            stored = plan.weight_assignments[path].scheme.scale.dtype
-            c.scale.data.copy_(c.scale.data.to(stored))
+            c.scale.data.copy_(
+                _stored_scale(c.scale.data, plan.weight_assignments[path])
+            )
         final = evaluate_codes(
             {p: c.hard() for p, c in codes.items()}, loss, len(batches)
         )
@@ -404,8 +441,8 @@ class GSQRefiner:
         # measurable are only noise.
         # A non-finite start (an overflow at the GPTQ codes) loses to any
         # finite fit; a non-finite fit never wins.
-        kept = not self.keep_better or (
-            math.isfinite(final) and (not math.isfinite(start) or final < start)
+        kept = math.isfinite(final) and (
+            not self.keep_better or not math.isfinite(start) or final < start
         )
         LOGGER.info(
             "GSQ %s: start %.4e -> fitted %.4e (%s)",
