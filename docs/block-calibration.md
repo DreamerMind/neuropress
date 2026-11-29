@@ -208,15 +208,21 @@ stages = (
 )
 ```
 
-Estimator targets that no stage covers are not quantized: they are logged and
-recorded in the block's `kept_float` as "in no explicit stage".
+Stage paths are the estimator's target modules themselves (`mlp.down_proj`,
+not `mlp`), and a target's tied aliases go in its stage; anything else is
+refused. Estimator targets that no stage covers are not quantized: they are
+logged and recorded in the block's `kept_float` as "in no explicit stage".
 
 A `refiner` (any object with the `BlockRefiner.refine` method) is called for
 each stage after the estimator and before the adapter. A refiner may also
 define `start(name)` and `finish(name)`, called before the block's first stage
 and after its last; `GSQRefiner` uses them to refuse a group that no stage
 planned. An estimator whose targets cannot be listed gets a warning that targets
-in no stage go unreported. It receives the block
+in no stage go unreported. With a `checkpoint_dir`, the refiner's
+`fingerprint()` (or else its `repr`) is part of each block's checkpoint key, so
+a refiner with neither (a plain class's repr holds a memory address) is refused.
+Resumed blocks skip the refiner, so `GSQRefiner.history` lists only the blocks
+fitted in the current process. It receives the block
 (stage targets still float, earlier stages adapted), the stage's plan, the
 student input batches, a callable returning the frozen float block, and the
 forward device, and edits the plan in place. The adapter then applies the

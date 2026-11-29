@@ -113,8 +113,11 @@ class BlockRefiner(Protocol):
     plan, the student-stream input batches on the host, a callable returning
     the frozen float block on the forward device, and the forward device. It
     edits the plan in place. :class:`~neuropress.gsq_refiner.GSQRefiner` is one.
-    The refiner's ``repr`` enters checkpoint fingerprints, so it must describe
-    every setting that changes the result.
+    Its ``fingerprint()``, if it defines one, or else its ``repr`` enters
+    checkpoint fingerprints, so it must describe every setting that changes
+    the result; the default object repr is refused. A resumed block does not
+    call the refiner, so state it keeps (``GSQRefiner.history``) covers only
+    the blocks fitted in this process.
     """
 
     def refine(
@@ -159,6 +162,39 @@ def _estimator_targets(estimator: Any) -> list[str] | None:
         return [t for targets in found if targets is not None for t in targets]
     targets = getattr(estimator, "_target_modules", None)
     return list(targets) if isinstance(targets, dict) else None
+
+
+def _estimator_aliases(estimator: Any) -> dict[str, str]:
+    """Each path sharing a target's weight, mapped to that target.
+
+    The adapter quantizes an alias with its target and keeps them tied.
+    """
+    members = getattr(estimator, "estimators", None)
+    if isinstance(members, list):  # CompositeEstimator
+        return {
+            a: t for member in members for a, t in _estimator_aliases(member).items()
+        }
+    aliases = getattr(estimator, "_tied_aliases", None) or {}
+    return {alias: target for target, names in aliases.items() for alias in names}
+
+
+def _refiner_fingerprint(refiner: Any) -> str:
+    """What identifies a refiner's settings across processes.
+
+    A ``fingerprint()`` method if it has one, else its ``repr``; the default
+    object repr holds a memory address, which would make every checkpoint
+    miss, so it is refused.
+    """
+    fingerprint = getattr(refiner, "fingerprint", None)
+    if callable(fingerprint):
+        return str(fingerprint())
+    if type(refiner).__repr__ is object.__repr__:
+        raise ValueError(
+            f"{type(refiner).__name__} has no stable repr for checkpoint "
+            "fingerprints: give it a fingerprint() method or a __repr__ that "
+            "describes its settings (a dataclass has one)"
+        )
+    return repr(refiner)
 
 
 class BlockQuantizationPipeline:
@@ -274,7 +310,11 @@ class BlockQuantizationPipeline:
                     else {}
                 ),
                 **({"stages": self.stages} if self.stages is not None else {}),
-                **({"refiner": repr(self.refiner)} if self.refiner is not None else {}),
+                **(
+                    {"refiner": _refiner_fingerprint(self.refiner)}
+                    if self.refiner is not None
+                    else {}
+                ),
                 "run_id": self.run_id,
                 "name": name,
                 "recipe": self.config.model_dump_json(),
@@ -333,11 +373,36 @@ class BlockQuantizationPipeline:
                 type(estimator).__name__,
             )
             return {}
-        covered = [path for stage in self.stages for path in stage]
+        # Stages select by exact name (select_targets), so each stage path
+        # must be a target (or a tied alias of one), not a parent module.
+        aliases = _estimator_aliases(estimator)
+        covered = {path for stage in self.stages for path in stage}
+        # A stage selects by exact name, so a target's tied aliases must be in
+        # its stage: alone, an alias collects nothing (the forward calls the
+        # target); left out, it stays float and the tie breaks.
+        stage_of = {path: i for i, stage in enumerate(self.stages) for path in stage}
+        split = {
+            alias: target
+            for alias, target in sorted(aliases.items())
+            if (alias in stage_of or target in stage_of)
+            and stage_of.get(alias) != stage_of.get(target)
+        }
+        if split:
+            raise ValueError(
+                f"tied paths in different stages, or one in none: {split}; put "
+                "each alias in the stage of the target it shares a weight with"
+            )
+        unknown = covered - set(targets) - set(aliases)
+        if unknown:
+            raise ValueError(
+                f"stage paths that are not estimator targets: {sorted(unknown)}; "
+                "stages list the target modules themselves (mlp.down_proj, "
+                "not mlp), as paths of the block"
+            )
         outside = {
             target: "in no explicit stage"
             for target in targets
-            if not any(target == p or target.startswith(f"{p}.") for p in covered)
+            if target not in covered
         }
         if outside:
             LOGGER.warning(

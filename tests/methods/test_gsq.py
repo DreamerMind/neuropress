@@ -703,7 +703,11 @@ def test_the_start_is_judged_at_the_stored_scales(monkeypatch):
 
     def spy(weights, loss, n):
         if not judged:  # the start: GPTQ codes at their scales
-            judged.append(made[0].scale.detach().clone())
+            codes = made[0]
+            expected = codes.init.float() * codes._expand(
+                codes.scale.detach().half().float()
+            )
+            judged.append((weights["attn.o"], expected))
         return evaluate(weights, loss, n)
 
     monkeypatch.setattr(gsq_refiner.GumbelCodes, "__init__", record)
@@ -715,8 +719,8 @@ def test_the_start_is_judged_at_the_stored_scales(monkeypatch):
         _recipe(nbits=4, transform="q4_0"), stages=(STAGES[0],), refiner=refiner
     )
     list(runner.run([("b", _Block().eval())], _batches(2)))
-    (scale,) = judged
-    torch.testing.assert_close(scale, scale.half().float(), rtol=0, atol=0)
+    ((start, expected),) = judged
+    torch.testing.assert_close(start, expected, rtol=0, atol=0)
 
 
 def test_mixed_panel_neighbours_get_f16_scales():
@@ -789,3 +793,97 @@ def test_an_underflowing_scale_is_lifted_as_the_packer_lifts_it():
 
     lifted = _f16(torch.tensor([1e-9, -1e-9]))
     assert lifted.tolist() == [F16_MIN_POSITIVE, F16_MIN_POSITIVE]
+
+
+def test_groups_the_packer_stores_as_zero_are_judged_as_zero():
+    from neuropress.gsq_refiner import _f16_scheme, _shipped_scale
+    from neuropress.qscheme import ZpScaleScheme
+
+    class Packed:
+        destination = "q4_0"
+        scheme = type("S", (), {"scale": torch.ones(1)})()
+
+    scale = torch.tensor([1e-9, 0.25, 1e6])
+    shipped = _shipped_scale(scale, Packed())
+    assert shipped[0] == 0 and shipped[1] == 0.25 and torch.isinf(shipped[2])
+    scheme = ZpScaleScheme(
+        zero_point=torch.zeros(2, 1, 1, 1),
+        scale=torch.tensor([1e-9, 0.25]).reshape(2, 1, 1, 1),
+        nbits=4,
+        calibration_data_shape=[2, 1, 1, 4],
+        qscheme_data_shape=[2, 1, 1, 1],
+    )
+    assert _f16_scheme(scheme).scale.flatten().tolist() == [0.0, 0.25]
+
+
+def test_a_shared_buffer_returns_to_its_device_under_every_name():
+    from neuropress.gsq_refiner import _placement
+
+    block = _Block()
+    table = torch.ones(3)
+    block.attn["v"].register_buffer("table", table)
+    block.up.register_buffer("table", table)
+    placement = _placement(block)
+    assert "attn.v.table" in placement and "up.table" in placement
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        (("attn",), ("up", "down")),  # a parent module, not a target
+        (("attn.v", "attn.o"), ("up", "down"), ("missing",)),
+        (("attn.v", "attn.o"), ("up",), ("up.weight",)),
+    ],
+)
+def test_stage_paths_must_be_estimator_targets(stages):
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=stages
+    )
+    with pytest.raises(ValueError, match="not estimator targets"):
+        list(runner.run([("b", _Block().eval())], _batches(2)))
+
+
+@pytest.mark.parametrize("listed", [("alias",), ("up",)])
+def test_a_tied_alias_shares_the_stage_of_its_target(listed):
+    def block():
+        b = _Block().eval()
+        b.alias = nn.Linear(64, 128, bias=False)
+        b.alias.weight = b.up.weight
+        return b
+
+    stages = (("attn.v", "attn.o", *listed, "down"),)
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=stages
+    )
+    with pytest.raises(
+        ValueError, match=r"tied paths in different stages.*'alias': 'up'"
+    ):
+        list(runner.run([("b", block())], _batches(2)))
+    stages = (("attn.v", "attn.o", "up", "alias", "down"),)
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=stages
+    )
+    (result,) = runner.run([("b", block())], _batches(2))
+    assert result.kept_float == {}
+    assert result.model.alias.weight is result.model.up.weight
+
+
+def test_a_refiner_without_a_stable_repr_is_refused_for_checkpoints(tmp_path):
+    class Plain:
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            pass
+
+    runner = BlockQuantizationPipeline(
+        _recipe(), stages=STAGES, refiner=Plain(), checkpoint_dir=tmp_path, run_id="t"
+    )
+    with pytest.raises(ValueError, match="no stable repr"):
+        list(runner.run([("b", _Block().eval())], _batches(2)))
+
+    class Named(Plain):
+        def fingerprint(self):
+            return "named-v1"
+
+    runner = BlockQuantizationPipeline(
+        _recipe(), stages=STAGES, refiner=Named(), checkpoint_dir=tmp_path, run_id="t"
+    )
+    list(runner.run([("b", _Block().eval())], _batches(2)))

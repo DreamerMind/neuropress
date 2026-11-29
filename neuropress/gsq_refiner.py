@@ -151,9 +151,13 @@ def _dense(assignment: Any) -> torch.Tensor:
 
 
 def _f16_scheme(scheme: Any) -> Any:
-    """*scheme* with its scales (every panel's, for a mixed one) as f16 stores them."""
+    """*scheme* as its packed export decodes (every panel's, for a mixed one).
+
+    Scales round to f16; groups whose scale underflows decode to zero.
+    """
     if isinstance(scheme, ZpScaleScheme):
-        return _with_scale(scheme, _f16(scheme.scale).to(scheme.scale.dtype))
+        scale = scheme.scale.to(torch.float16).to(scheme.scale.dtype)
+        return _with_scale(scheme, scale)
     if isinstance(scheme, QSchemeGroup):
         panels = [
             panel.model_copy(update={"qscheme": _f16_scheme(panel.qscheme)})
@@ -183,16 +187,32 @@ def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
 def _f16(scale: torch.Tensor) -> torch.Tensor:
     """*scale* rounded to f16, an underflow lifted to the smallest positive f16.
 
-    The rule of the min-max estimator and the packer, so what GSQ judges is
-    what ships.
+    The scale the packer and the min-max estimator store.
     """
     rounded = scale.to(torch.float16)
     return rounded.masked_fill(rounded == 0, F16_MIN_POSITIVE)
 
 
+def _shipped_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
+    """The scale that gives *qw*'s exported weights, for judging a fit.
+
+    The packer stores the groups whose f16 scale underflows as exact zeros
+    (codes at the zero point), so they are judged at scale zero. A scale
+    beyond the f16 range becomes inf: the loss is not finite, so a fitted
+    one is never kept (the packer would refuse it).
+    """
+    if not _stores_f16(qw):
+        return scale.to(qw.scheme.scale.dtype)
+    return scale.to(torch.float16).to(qw.scheme.scale.dtype)
+
+
 def _placement(block: nn.Module) -> dict[str, torch.device]:
     """The device of each parameter and buffer, by name."""
-    tensors = [*block.named_parameters(), *block.named_buffers()]
+    # every name of a shared tensor: block.to() gives each owner its own copy
+    tensors = [
+        *block.named_parameters(remove_duplicate=False),
+        *block.named_buffers(remove_duplicate=False),
+    ]
     return {name: t.device for name, t in tensors}
 
 
@@ -435,14 +455,22 @@ class GSQRefiner:
             target = targets[i].to(out.device)
             return (out.float() - target.float()).pow(2).mean()
 
-        # Both sides judged at the scales the export stores: the start is
-        # the GPTQ result as written, not its float32 masters.
+        # Both sides are judged as the export decodes them: the start is the
+        # GPTQ result as written, not its float32 masters. The fit itself
+        # starts from the stored scales.
+        def shipped(levels: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return {
+                p: levels[p].float()
+                * c._expand(_shipped_scale(c.scale.data, plan.weight_assignments[p]))
+                for p, c in codes.items()
+            }
+
+        start = evaluate_codes(
+            shipped({p: c.init for p, c in codes.items()}), loss, len(batches)
+        )
         for path, c in codes.items():
             stored = _stored_scale(c.scale.data, plan.weight_assignments[path])
             c.scale.data.copy_(stored)
-        start = evaluate_codes(
-            {p: c.initial() for p, c in codes.items()}, loss, len(batches)
-        )
         label = f"{name} {'|'.join(group.targets)}"
         history = fit_gumbel_codes(
             codes,
@@ -452,14 +480,14 @@ class GSQRefiner:
             generator=generator,
             log=lambda line: LOGGER.info("GSQ %s: %s", label, line),
         )
-        # Judge the scales the export will store, not their float32 masters.
+        final = evaluate_codes(
+            shipped({p: c.hard_levels() for p, c in codes.items()}), loss, len(batches)
+        )
+        # Written as stored: f16, an underflow lifted to the smallest f16.
         for path, c in codes.items():
             c.scale.data.copy_(
                 _stored_scale(c.scale.data, plan.weight_assignments[path])
             )
-        final = evaluate_codes(
-            {p: c.hard() for p, c in codes.items()}, loss, len(batches)
-        )
         # On a tie the GPTQ codes stay: fitted codes that change nothing
         # measurable are only noise.
         # A non-finite start (an overflow at the GPTQ codes) loses to any
