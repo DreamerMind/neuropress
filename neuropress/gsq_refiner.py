@@ -39,6 +39,7 @@ from torch import nn
 from torch.func import functional_call
 from torch_to_nnef.tensor.quant import QTensor
 
+from .block_pipeline import for_block
 from .calibration.batches import call_batch, move_batch
 from .methods.gsq import (
     GSQConfig,
@@ -297,6 +298,9 @@ class GSQRefiner:
         groups: Weight groups, each optimized in the pipeline stage that plans
             all its targets. Planned weights outside every group keep their
             codes, and are used quantized while the stage's groups are fitted.
+            For models whose blocks differ, a mapping from block-name patterns
+            (``fnmatch``, first match wins) to each block's groups; a block no
+            pattern matches is refused, and ``()`` fits nothing in a block.
         config: GSQ optimization settings.
         keep_better: Keep the starting codes of a group whose fitted codes do
             not lower the objective on the calibration batches.
@@ -308,9 +312,13 @@ class GSQRefiner:
 
     ``history`` collects one record per fitted group: its targets, the loss of
     the starting codes, the loss of the fitted codes and whether they were kept.
+
+    Outside :class:`BlockQuantizationPipeline`, call ``start(name)`` before a
+    block's stages and ``finish(name)`` after them: ``finish`` reports groups no
+    stage planned and frees what the block recorded.
     """
 
-    groups: tuple[GSQGroup, ...]
+    groups: tuple[GSQGroup, ...] | Mapping[str, tuple[GSQGroup, ...]]
     config: GSQConfig = field(default_factory=GSQConfig)
     keep_better: bool = True
     # Placement only: left out of the repr, which fingerprints checkpoints.
@@ -324,21 +332,29 @@ class GSQRefiner:
     )
 
     def __post_init__(self) -> None:
-        seen: set[str] = set()
-        for group in self.groups:
-            if isinstance(group.targets, str):
-                raise ValueError(
-                    "GSQGroup targets is a tuple of module paths "
-                    f"(GSQGroup(({group.targets!r},))), not a path"
-                )
-            if not group.targets or seen & set(group.targets):
-                raise ValueError("GSQ groups need distinct, nonempty targets")
-            seen.update(group.targets)
+        choices = (
+            self.groups.values() if isinstance(self.groups, Mapping) else [self.groups]
+        )
+        for groups in choices:
+            seen: set[str] = set()
+            for group in groups:
+                if isinstance(group.targets, str):
+                    raise ValueError(
+                        "GSQGroup targets is a tuple of module paths "
+                        f"(GSQGroup(({group.targets!r},))), not a path"
+                    )
+                if not group.targets or seen & set(group.targets):
+                    raise ValueError("GSQ groups need distinct, nonempty targets")
+                seen.update(group.targets)
 
-    def _check_paths(self, block: nn.Module) -> None:
+    def _groups(self, name: str) -> tuple[GSQGroup, ...]:
+        """The groups of block *name*."""
+        return tuple(for_block(self.groups, name, "GSQ groups"))
+
+    def _check_paths(self, block: nn.Module, groups: tuple[GSQGroup, ...]) -> None:
         """Fail on a group path the block does not have, rather than skip it."""
         modules = dict(block.named_modules())
-        for group in self.groups:
+        for group in groups:
             for path in (*group.targets, group.objective):
                 if path not in modules:
                     raise ValueError(f"GSQ group path {path!r} is not in the block")
@@ -363,7 +379,8 @@ class GSQRefiner:
             device: Forward device.
             name: Block name, for logs and ``history``.
         """
-        self._check_paths(block)
+        block_groups = self._groups(name)
+        self._check_paths(block, block_groups)
         planned = set(plan.weight_assignments)
         tied = _tied_paths(block, plan.weight_assignments)
         fitted_by: dict[str, tuple[str, ...]] = {}
@@ -372,7 +389,7 @@ class GSQRefiner:
         handled = planned | set(plan.kept_float)
         groups = []
         done = self._handled.setdefault(name, set())
-        for group in self.groups:
+        for index, group in enumerate(block_groups):
             # one target per tied weight: the first the group lists
             by_weight: dict[str, str] = {}
             for t in group.targets:
@@ -389,7 +406,7 @@ class GSQRefiner:
             if set(group.targets) & handled:
                 # planned or kept float here; float members of a group are
                 # spread over stages only if all of them are float
-                done.add(self.groups.index(group))
+                done.add(index)
             if not targets:
                 continue
             if not set(group.targets) <= handled:
@@ -397,14 +414,14 @@ class GSQRefiner:
                     f"a GSQ group spans pipeline stages, or has a target in no "
                     f"stage: {group.targets}"
                 )
-            if len(targets) < len(group.targets):
+            if set(group.targets) - planned:
                 LOGGER.warning(
                     "GSQ %s: %s kept float by the estimator, fitting %s only",
                     name,
                     sorted(set(group.targets) - planned),
                     targets,
                 )
-            groups.append((self.groups.index(group), replace(group, targets=targets)))
+            groups.append((index, replace(group, targets=targets)))
         if not groups:
             return
         home = _placement(block)
@@ -433,7 +450,7 @@ class GSQRefiner:
         left out of every stage would otherwise keep its GPTQ codes silently.
         """
         done = self._handled.pop(name, set())
-        missing = [g.targets for i, g in enumerate(self.groups) if i not in done]
+        missing = [g.targets for i, g in enumerate(self._groups(name)) if i not in done]
         if missing:
             raise ValueError(
                 f"GSQ {name}: no stage planned the groups {missing}; add their "
@@ -468,8 +485,8 @@ class GSQRefiner:
     def _fit(
         self, block, plan, batches, teacher, group, device, name, index, tied
     ) -> None:
-        # distinct noise per block and group (index in self.groups, so groups
-        # of different stages differ too), reproducible across processes
+        # distinct noise per block and group (index in the block's groups, so
+        # groups of different stages differ too), reproducible across processes
         offset = zlib.crc32(name.encode()) % (1 << 30) + index
         config = replace(self.config, seed=self.config.seed + offset)
         generator = torch.Generator(device).manual_seed(config.seed)
@@ -542,9 +559,14 @@ class GSQRefiner:
                 for p, c in codes.items()
             }
 
-        start = evaluate_codes(
-            shipped({p: c.init for p, c in codes.items()}), loss, len(batches)
-        )
+        begin = shipped({p: c.init for p, c in codes.items()})
+        for p, c in codes.items():
+            qw = plan.weight_assignments[p]
+            if _stores_f16(qw) and not _packable(qw.scheme):
+                # the packer refuses the start; the adapter then installs it
+                # at full precision, which a fit must beat to be kept
+                begin[p] = c.initial()
+        start = evaluate_codes(begin, loss, len(batches))
         for path, c in codes.items():
             stored = _stored_scale(c.scale.data, plan.weight_assignments[path])
             c.scale.data.copy_(stored)

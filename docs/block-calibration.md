@@ -213,11 +213,24 @@ not `mlp`), and a target's tied aliases go in its stage; anything else is
 refused. Estimator targets that no stage covers are not quantized: they are
 logged and recorded in the block's `kept_float` as "in no explicit stage".
 
+When blocks differ (hybrid attention layers, dense first layers of an MoE),
+`stages` and `GSQRefiner(groups=...)` also take a mapping from block-name
+patterns (`fnmatch`, first match wins) to that block's value. A block that no
+pattern matches is refused, and `()` as a block's groups fits nothing there:
+
+```python
+stages = {
+    "model.layers.0": (attention_stage, dense_mlp_stage),
+    "*": (attention_stage, expert_stage),
+}
+```
+
 A `refiner` (any object with the `BlockRefiner.refine` method) is called for
 each stage after the estimator and before the adapter. A refiner may also
 define `start(name)` and `finish(name)`, called before the block's first stage
 and after its last; `GSQRefiner` uses them to refuse a group that no stage
-planned. An estimator whose targets cannot be listed gets a warning that targets
+planned (outside the block pipeline, call them yourself around a block's
+stages). An estimator whose targets cannot be listed gets a warning that targets
 in no stage go unreported. With a `checkpoint_dir`, the refiner's
 `fingerprint()` (or else its `repr`) is part of each block's checkpoint key, so
 a refiner with neither (a plain class's repr holds a memory address) is refused.

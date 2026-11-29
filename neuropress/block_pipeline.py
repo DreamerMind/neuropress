@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import importlib.metadata
 import json
 import logging
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -146,6 +147,34 @@ def _refiner_hook(refiner: Any, hook: str, name: str) -> None:
         method(name)
 
 
+def for_block(choice: Any, name: str, what: str) -> Any:
+    """*choice* for block *name*: itself, or the first pattern match of a mapping.
+
+    A mapping goes from block-name patterns (``fnmatch``) to per-block values,
+    for models whose blocks differ (hybrid attention, dense first layers of an
+    MoE). A block no pattern matches is refused rather than skipped.
+    """
+    if not isinstance(choice, Mapping):
+        return choice
+    for pattern, value in choice.items():
+        if fnmatch.fnmatchcase(name, pattern):
+            return value
+    raise ValueError(f"no {what} pattern matches block {name!r}: {list(choice)}")
+
+
+def _checked_stages(stages: Any) -> tuple[tuple[str, ...], ...]:
+    """*stages* as a tuple of tuples, refusing a malformed schedule."""
+    if isinstance(stages, str) or any(isinstance(s, str) for s in stages):
+        raise ValueError(
+            "stages is a tuple of stages, each a tuple of module paths "
+            '(stages=(("a", "b"),)), not a tuple of paths'
+        )
+    flat = [path for stage in stages for path in stage]
+    if not stages or not all(stages) or len(set(flat)) != len(flat):
+        raise ValueError("Stages must be nonempty with distinct module paths")
+    return tuple(tuple(stage) for stage in stages)
+
+
 def _estimator_targets(estimator: Any) -> list[str] | None:
     """The targets a prepared estimator selects, or ``None`` if it cannot tell."""
     declare = getattr(estimator, "declare_targets", None)
@@ -214,7 +243,9 @@ class BlockQuantizationPipeline:
     adapt independent targets together, then recollect for dependent targets.
     The trace requires a functional eval forward; teacher weights stay frozen.
     ``stages`` gives the stages explicitly instead (block-relative module
-    paths, in order), with no trace and no dependency check.
+    paths, in order), with no trace and no dependency check. For models whose
+    blocks differ, it may map block-name patterns (``fnmatch``, first match
+    wins) to each block's stages; a block no pattern matches is refused.
 
     ``refiner`` (a :class:`BlockRefiner`) may rewrite each stage's plan before
     it is applied, for example to fit the codes to the float block's output.
@@ -232,7 +263,9 @@ class BlockQuantizationPipeline:
         run_id: str | None = None,
         inference_model: Callable[[nn.Module], nn.Module] | None = None,
         target_paths: tuple[str, ...] | None = None,
-        stages: tuple[tuple[str, ...], ...] | None = None,
+        stages: tuple[tuple[str, ...], ...]
+        | Mapping[str, tuple[tuple[str, ...], ...]]
+        | None = None,
         refiner: BlockRefiner | None = None,
     ) -> None:
         if input_source not in {"float", "sequential"}:
@@ -254,19 +287,16 @@ class BlockQuantizationPipeline:
                 raise ValueError("Give either target_paths or stages")
             if input_source != "sequential":
                 raise ValueError("Explicit stages require input_source=sequential")
-            if isinstance(stages, str) or any(isinstance(s, str) for s in stages):
-                raise ValueError(
-                    "stages is a tuple of stages, each a tuple of module paths "
-                    '(stages=(("a", "b"),)), not a tuple of paths'
-                )
-            flat = [path for stage in stages for path in stage]
-            if not stages or not all(stages) or len(set(flat)) != len(flat):
-                raise ValueError("Stages must be nonempty with distinct module paths")
+            if isinstance(stages, Mapping):
+                # per block-name pattern, for models whose blocks differ
+                if not stages:
+                    raise ValueError("Stages per block pattern need a pattern")
+                stages = {p: _checked_stages(s) for p, s in stages.items()}
+            else:
+                stages = _checked_stages(stages)
         if refiner is not None and input_source != "sequential":
             raise ValueError("A refiner requires input_source=sequential")
-        self.stages = (
-            tuple(tuple(stage) for stage in stages) if stages is not None else None
-        )
+        self.stages = stages
         self.refiner = refiner
         self.target_paths = tuple(target_paths) if target_paths is not None else None
         self.config = config
@@ -309,7 +339,11 @@ class BlockQuantizationPipeline:
                     if self.target_paths is not None
                     else {}
                 ),
-                **({"stages": self.stages} if self.stages is not None else {}),
+                **(
+                    {"stages": for_block(self.stages, name, "stages")}
+                    if self.stages is not None
+                    else {}
+                ),
                 **(
                     {"refiner": _refiner_fingerprint(self.refiner)}
                     if self.refiner is not None
@@ -356,13 +390,14 @@ class BlockQuantizationPipeline:
             registry.register_requests(estimator.declare_statistics())
             return registry.requires_pairing()
 
-    def _outside_stages(self, model: nn.Module) -> dict[str, str]:
-        """Estimator targets of *model* that no explicit stage covers.
+    def _outside_stages(
+        self, model: nn.Module, explicit: tuple[tuple[str, ...], ...]
+    ) -> dict[str, str]:
+        """Estimator targets of *model* that no *explicit* stage covers.
 
         They are not quantized; recorded in ``kept_float`` like every other
         target left float, rather than dropped without a word.
         """
-        assert self.stages is not None
         estimator = self.config.build().param_estimator
         estimator.prepare(model)
         targets = _estimator_targets(estimator)
@@ -376,11 +411,11 @@ class BlockQuantizationPipeline:
         # Stages select by exact name (select_targets), so each stage path
         # must be a target (or a tied alias of one), not a parent module.
         aliases = _estimator_aliases(estimator)
-        covered = {path for stage in self.stages for path in stage}
+        covered = {path for stage in explicit for path in stage}
         # A stage selects by exact name, so a target's tied aliases must be in
         # its stage: alone, an alias collects nothing (the forward calls the
         # target); left out, it stays float and the tie breaks.
-        stage_of = {path: i for i, stage in enumerate(self.stages) for path in stage}
+        stage_of = {path: i for i, stage in enumerate(explicit) for path in stage}
         split = {
             alias: target
             for alias, target in sorted(aliases.items())
@@ -476,6 +511,9 @@ class BlockQuantizationPipeline:
         # returns to the host only where a copy is taken from it, and on
         # failure the finally clause brings back everything placed on a device.
         source = reference if self.input_source == "float" else student
+        explicit = (
+            for_block(self.stages, name, "stages") if self.stages is not None else None
+        )
         schedule = None
         teacher = None
         observed = None
@@ -490,8 +528,8 @@ class BlockQuantizationPipeline:
             # Without target_paths the whole block is one stage that selects
             # every estimator target, exactly like a whole-model pipeline run.
             stages: tuple[tuple[str, ...] | None, ...] = (None,)
-            if self.stages is not None:
-                schedule = QuantizationSchedule(self.stages)
+            if explicit is not None:
+                schedule = QuantizationSchedule(explicit)
                 stages = schedule.stages
             elif self.target_paths is not None:
                 # Batches are compared on the host and only the traced ones
@@ -509,8 +547,8 @@ class BlockQuantizationPipeline:
             if self.refiner is not None or self._later_stages_pair(model, stages):
                 model.cpu()
                 teacher = copy.deepcopy(model)
-            if self.stages is not None:
-                plan.kept_float.update(self._outside_stages(model))
+            if explicit is not None:
+                plan.kept_float.update(self._outside_stages(model, explicit))
             if self.refiner is not None:
                 _refiner_hook(self.refiner, "start", name)
             for index, stage in enumerate(stages):

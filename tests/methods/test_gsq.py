@@ -1,6 +1,8 @@
 """GSQ: Gumbel-Softmax code refinement and its block refiner."""
 
+import math
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 import torch
@@ -1026,3 +1028,74 @@ def test_a_negative_scale_is_judged_as_the_packer_refuses_it():
     from neuropress.gsq_refiner import _shipped_scale
 
     assert torch.isinf(_shipped_scale(torch.tensor([-0.25]), _Packed(), 8)).all()
+
+
+def test_a_start_the_packer_refuses_is_judged_at_full_precision(monkeypatch):
+    import neuropress.gsq_refiner as gsq_refiner
+
+    judged = []
+    evaluate = gsq_refiner.evaluate_codes
+
+    def record(weights, *args, **kwargs):
+        judged.append({p: w.detach().clone() for p, w in weights.items()})
+        return evaluate(weights, *args, **kwargs)
+
+    monkeypatch.setattr(gsq_refiner, "evaluate_codes", record)
+
+    class Huge(GSQRefiner):
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            qw = plan.weight_assignments["attn.o"]
+            scale = qw.scheme.scale.clone()
+            scale[0] = 7e4  # beyond what f16 decodes: the packer refuses it
+            plan.weight_assignments["attn.o"] = replace(
+                qw, scheme=gsq_refiner._with_scale(qw.scheme, scale)
+            )
+            super().refine(block, plan, batches, teacher, device=device, name=name)
+
+    refiner = Huge(
+        (GSQGroup(("attn.o",), objective="mix"),), GSQConfig(epochs=1, batch_size=2)
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(nbits=4, transform="q4_0"), stages=(STAGES[0],), refiner=refiner
+    )
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    assert torch.isfinite(judged[0]["attn.o"]).all()
+    assert math.isfinite(refiner.history[0]["start_loss"])
+
+
+def test_a_collapsed_tied_alias_is_not_reported_as_kept_float(caplog):
+    refiner = GSQRefiner(
+        (GSQGroup(("up", "alias", "down")),), GSQConfig(epochs=1, batch_size=2)
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=TIED_STAGES, refiner=refiner
+    )
+    with caplog.at_level("WARNING", logger="neuropress.gsq_refiner"):
+        list(runner.run([("b", _tied_block())], _batches(2)))
+    assert refiner.history[0]["targets"] == ("up", "down")
+    assert "kept float by the estimator" not in caplog.text
+
+
+def test_stages_and_groups_can_differ_per_block():
+    refiner = GSQRefiner(
+        {"first": GROUPS, "*": (GSQGroup(("up", "down")),)},
+        GSQConfig(epochs=1, batch_size=2),
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(), stages={"first": STAGES, "*": (STAGES[1],)}, refiner=refiner
+    )
+    (first,) = runner.run([("first", _Block().eval())], _batches(2))
+    (later,) = runner.run([("later", _Block().eval())], _batches(2))
+    assert [h["block"] for h in refiner.history] == ["first", "first", "later"]
+    assert first.kept_float == {}
+    assert set(later.kept_float) == {"attn.v", "attn.o"}
+
+
+def test_a_block_no_pattern_matches_is_refused():
+    runner = BlockQuantizationPipeline(_recipe(), stages={"first": STAGES})
+    with pytest.raises(ValueError, match="no stages pattern matches block 'b'"):
+        list(runner.run([("b", _Block().eval())], _batches(2)))
+    refiner = GSQRefiner({"first": GROUPS}, GSQConfig(epochs=1))
+    runner = BlockQuantizationPipeline(_recipe(), stages=STAGES, refiner=refiner)
+    with pytest.raises(ValueError, match="no GSQ groups pattern matches block 'b'"):
+        list(runner.run([("b", _Block().eval())], _batches(2)))

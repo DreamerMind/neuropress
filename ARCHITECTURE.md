@@ -86,7 +86,7 @@ GSQ (arXiv:2604.18556) refines the codes and scales of a planned symmetric scala
 
 - `methods/gsq.py`: `GumbelCodes` (logits over all grid levels up to `full_levels`, else shifts around the starting level; Gaussian prior on the starting level), the `_Relax` autograd function (fused into one kernel each way on CUDA via `torch.compile`), `Lion`, and `fit_gumbel_codes(codes, loss, n_items, config)`, which takes any `loss(weights, i)`.
 - `gsq_refiner.py`: `GSQRefiner`, a `BlockRefiner` that fits `GSQGroup`s of planned weights to the float block's output (or a submodule's, via a forward hook that stops the forward there) and writes the codes and scales back into the plan.
-- Hooks: `QuantizationPipeline.run(refine_plan=...)` runs between estimation and adaptation; `BlockQuantizationPipeline(stages=..., refiner=...)` gives explicit stages and calls the refiner per stage with the block, the plan, the student batches and the frozen float block.
+- Hooks: `QuantizationPipeline.run(refine_plan=...)` runs between estimation and adaptation; `BlockQuantizationPipeline(stages=..., refiner=...)` gives explicit stages (or a mapping from block-name patterns to stages, for blocks that differ) and calls the refiner per stage with the block, the plan, the student batches and the frozen float block.
 
 ### Pipeline wiring: `_cache` and `_spans`
 
