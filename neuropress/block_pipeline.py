@@ -245,7 +245,8 @@ class BlockQuantizationPipeline:
     ``stages`` gives the stages explicitly instead (block-relative module
     paths, in order), with no trace and no dependency check. For models whose
     blocks differ, it may map block-name patterns (``fnmatch``, first match
-    wins) to each block's stages; a block no pattern matches is refused.
+    wins) to each block's stages; a block no pattern matches is refused, and
+    one mapped to ``()`` stays float.
 
     ``refiner`` (a :class:`BlockRefiner`) may rewrite each stage's plan before
     it is applied, for example to fit the codes to the float block's output.
@@ -291,7 +292,8 @@ class BlockQuantizationPipeline:
                 # per block-name pattern, for models whose blocks differ
                 if not stages:
                     raise ValueError("Stages per block pattern need a pattern")
-                stages = {p: _checked_stages(s) for p, s in stages.items()}
+                # () keeps a block float, its targets recorded in kept_float
+                stages = {p: _checked_stages(s) if s else () for p, s in stages.items()}
             else:
                 stages = _checked_stages(stages)
         if refiner is not None and input_source != "sequential":
@@ -523,12 +525,20 @@ class BlockQuantizationPipeline:
             assert teacher is not None
             return teacher.to(self.forward_device).eval()
 
+        def place_teacher_view() -> nn.Module:
+            # The refiner fits the inference view (``observed``), so its
+            # reference forward runs through the same view of the float block.
+            assert teacher is not None
+            return self._inference_view(teacher).to(self.forward_device).eval()
+
         try:
             reference_outputs = self._forward(model, reference)
             # Without target_paths the whole block is one stage that selects
             # every estimator target, exactly like a whole-model pipeline run.
             stages: tuple[tuple[str, ...] | None, ...] = (None,)
-            if explicit is not None:
+            if explicit == ():
+                stages = ()  # a block mapped to no stages stays float
+            elif explicit is not None:
                 schedule = QuantizationSchedule(explicit)
                 stages = schedule.stages
             elif self.target_paths is not None:
@@ -575,7 +585,7 @@ class BlockQuantizationPipeline:
                             self.refiner.refine,
                             observed,
                             batches=source,
-                            teacher=place_teacher,
+                            teacher=place_teacher_view,
                             device=self.forward_device,
                             name=name,
                         )

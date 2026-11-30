@@ -39,6 +39,7 @@ from torch import nn
 from torch.func import functional_call
 from torch_to_nnef.tensor.quant import QTensor
 
+from .adapter import installed_weight
 from .block_pipeline import for_block
 from .calibration.batches import call_batch, move_batch
 from .methods.gsq import (
@@ -49,11 +50,9 @@ from .methods.gsq import (
     fit_gumbel_codes,
 )
 from .plan import QuantizationPlan, QuantizedWeight
-from .qscheme import QSchemeGroup, ZpScaleScheme
+from .qscheme import ZpScaleScheme
 
 LOGGER = logging.getLogger(__name__)
-
-_F16_MAX = float(torch.finfo(torch.float16).max)
 
 
 @dataclass(frozen=True)
@@ -137,124 +136,19 @@ def _scalar_parts(
     return levels, scale, -zp, scheme.maxq - zp, zp
 
 
-def _dense(assignment: Any) -> torch.Tensor:
-    """The weight a plan entry gives the adapted module, as a plain tensor.
+def _dense(assignment: Any, name: str, module: nn.Module) -> torch.Tensor:
+    """The weight a plan entry gives the adapted *module*, as a plain tensor.
 
-    Scalar plans dequantize; VQ and packed trellis plans are torch_to_nnef
+    Scalar plans go through the adapter's own packing and decode as the export
+    ships them, at full precision where the packer refuses them (see
+    :func:`installed_weight`); VQ and packed trellis plans are torch_to_nnef
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
-        if _stores_f16(assignment):
-            assignment = replace(
-                assignment, scheme=_installed_scheme(assignment.scheme)
-            )
-        return assignment.dequantize()
+        return installed_weight(assignment, name, module)[0]
     if isinstance(assignment, QTensor):
         return assignment.decompress()
     return assignment
-
-
-def _installed_scheme(scheme: Any) -> Any:
-    """A packed plan's *scheme* as the adapter installs it.
-
-    The GPTQ grid may hold f32 scales the export rounds to f16. What the
-    packer refuses stays at full precision instead (the adapter keeps it
-    float): the whole weight, or for a mixed one each bit width's branch, as
-    the adapter packs the panels of one bit width together.
-    """
-    if isinstance(scheme, QSchemeGroup):
-        refused = {
-            getattr(p.qscheme, "nbits", None)
-            for p in scheme.panels
-            if not _packable(p.qscheme)
-        }
-        panels = [
-            panel
-            if getattr(panel.qscheme, "nbits", None) in refused
-            else panel.model_copy(update={"qscheme": _f16_scheme(panel.qscheme)})
-            for panel in scheme.panels
-        ]
-        return scheme.model_copy(update={"panels": panels})
-    return _f16_scheme(scheme) if _packable(scheme) else scheme
-
-
-def _f16_scheme(scheme: Any) -> Any:
-    """*scheme* as its packed export decodes (every panel's, for a mixed one).
-
-    Scales round to f16; groups whose scale underflows decode to zero.
-    """
-    if isinstance(scheme, ZpScaleScheme):
-        scale = scheme.scale.to(torch.float16).to(scheme.scale.dtype)
-        return _with_scale(scheme, scale)
-    if isinstance(scheme, QSchemeGroup):
-        panels = [
-            panel.model_copy(update={"qscheme": _f16_scheme(panel.qscheme)})
-            for panel in scheme.panels
-        ]
-        return scheme.model_copy(update={"panels": panels})
-    return scheme
-
-
-def _packable(scheme: Any) -> bool:
-    """Whether the packer stores *scheme* (every panel's, for a mixed one).
-
-    It refuses scales that are negative or beyond the f16 range, and those
-    whose farthest code from the zero point would decode beyond it.
-    """
-    if isinstance(scheme, ZpScaleScheme):
-        scale = scheme.scale.to(torch.float16).float()
-        zero = scheme.zero_point.float()
-        steps = torch.maximum(zero.abs(), (scheme.maxq - zero).abs())
-        return bool(
-            (torch.isfinite(scale) & (scale >= 0) & (scale * steps <= _F16_MAX)).all()
-        )
-    if isinstance(scheme, QSchemeGroup):
-        return all(_packable(panel.qscheme) for panel in scheme.panels)
-    return True
-
-
-def _stores_f16(qw: QuantizedWeight) -> bool:
-    """Whether *qw*'s destination stores f16 scales (every packed format)."""
-    return isinstance(qw.destination, str) and qw.destination != "identity"
-
-
-def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
-    """*scale* as the plan should hold it for *qw*'s export, in the scheme's dtype.
-
-    Packed formats keep f16 scales, so a scale is rounded to f16, except one
-    that underflows: it keeps its value below the f16 range, so the packer
-    stores its group as zero, as it does for GPTQ plans (the group is judged
-    at zero, see :func:`_shipped_scale`). The min-max estimator lifts such
-    scales to the smallest f16 itself; GSQ refines GPTQ codes. One beyond the
-    f16 range becomes the largest f16, so a fit can start from it rather than
-    from inf (it is still judged refused, see :func:`_shipped_scale`).
-    """
-    dtype = qw.scheme.scale.dtype
-    if not _stores_f16(qw):
-        return scale.to(dtype)
-    rounded = scale.to(torch.float16).to(scale.dtype).clamp(-_F16_MAX, _F16_MAX)
-    return torch.where(rounded == 0, scale, rounded).to(dtype)
-
-
-def _shipped_scale(
-    scale: torch.Tensor, qw: QuantizedWeight, max_steps: int
-) -> torch.Tensor:
-    """The scale that gives *qw*'s exported weights, for judging a fit.
-
-    The packer stores the groups whose f16 scale underflows as exact zeros
-    (codes at the zero point), so they are judged at scale zero. It refuses
-    a negative scale, one beyond the f16 range, or one whose farthest level
-    from the zero point (*max_steps* away) would decode beyond it; such a
-    scale becomes inf, so the loss is not finite and a fit that needs it is
-    never kept.
-    """
-    if not _stores_f16(qw):
-        return scale.to(qw.scheme.scale.dtype)
-    rounded = scale.to(torch.float16).float()
-    refused = (
-        ~torch.isfinite(rounded) | (rounded < 0) | (rounded * max_steps > _F16_MAX)
-    )
-    return rounded.masked_fill(refused, math.inf).to(qw.scheme.scale.dtype)
 
 
 def _tied_paths(block: nn.Module, paths: Any) -> dict[str, str]:
@@ -500,8 +394,9 @@ class GSQRefiner:
         for path, qw in plan.weight_assignments.items():
             if tied[path] in excluded or tied[path] != path:
                 continue
-            weight = block.get_submodule(path).weight
-            dense = _dense(qw)
+            module = block.get_submodule(path)
+            weight = module.weight
+            dense = _dense(qw, path, module)
             fixed[f"{path}.weight"] = dense.reshape(weight.shape).to(
                 device, weight.dtype
             )
@@ -570,31 +465,25 @@ class GSQRefiner:
             target = targets[i].to(out.device)
             return (out.float() - target.float()).pow(2).mean()
 
-        # Both sides are judged as the export decodes them: the start is the
-        # GPTQ result as written, not its float32 masters. The fit itself
-        # starts from the stored scales.
-        def shipped(levels: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-            return {
-                p: levels[p].float()
-                * c._expand(
-                    _shipped_scale(
-                        c.scale.data, plan.weight_assignments[p], max(-c.qmin, c.qmax)
-                    )
-                )
-                for p, c in codes.items()
-            }
+        modules = {p: block.get_submodule(p) for p in codes}
 
-        begin = shipped({p: c.init for p, c in codes.items()})
-        for p, c in codes.items():
-            qw = plan.weight_assignments[p]
-            if _stores_f16(qw) and not _packable(qw.scheme):
-                # the packer refuses the start; the adapter then installs it
-                # at full precision, which a fit must beat to be kept
-                begin[p] = c.initial()
+        def installed(
+            entries: Mapping[str, QuantizedWeight],
+        ) -> tuple[dict[str, torch.Tensor], bool]:
+            """Weights as the adapter installs *entries*; whether all packed."""
+            weights, packed = {}, True
+            for p, qw in entries.items():
+                w, ok = installed_weight(qw, p, modules[p])
+                weights[p] = w.reshape(codes[p].init.shape).float().to(device)
+                packed = packed and ok
+            return weights, packed
+
+        # Both sides are judged as the export ships them, through the
+        # adapter's own packing: the start is the GPTQ result as written (at
+        # full precision where the packer refuses it, as the adapter then
+        # installs it), not its float32 masters.
+        begin, _ = installed({p: plan.weight_assignments[p] for p in codes})
         start = evaluate_codes(begin, loss, len(batches))
-        for path, c in codes.items():
-            stored = _stored_scale(c.scale.data, plan.weight_assignments[path])
-            c.scale.data.copy_(stored)
         label = f"{name} {'|'.join(group.targets)}"
         history = fit_gumbel_codes(
             codes,
@@ -604,19 +493,18 @@ class GSQRefiner:
             generator=generator,
             log=lambda line: LOGGER.info("GSQ %s: %s", label, line),
         )
-        final = evaluate_codes(
-            shipped({p: c.hard_levels() for p, c in codes.items()}), loss, len(batches)
-        )
-        # Written as stored: f16, an underflow below the f16 range.
-        for path, c in codes.items():
-            c.scale.data.copy_(
-                _stored_scale(c.scale.data, plan.weight_assignments[path])
-            )
+        fitted = {
+            p: _write_back(plan.weight_assignments[p], c, zero_points[p])
+            for p, c in codes.items()
+        }
+        judged, packed = installed(fitted)
+        # Fitted codes the packer refuses would ship as a float layer, which
+        # is not a quantized fit: they are never kept.
+        final = evaluate_codes(judged, loss, len(batches)) if packed else math.inf
         # On a tie the GPTQ codes stay: fitted codes that change nothing
         # measurable are only noise.
-        # A non-finite start (a start the packer refuses is judged at full
-        # precision, so an overflow in the forward itself) loses to any finite
-        # fit; a non-finite fit never wins.
+        # A non-finite start (an overflow in the forward itself) loses to any
+        # finite fit; a non-finite fit never wins.
         kept = math.isfinite(final) and (
             not self.keep_better or not math.isfinite(start) or final < start
         )
@@ -639,11 +527,8 @@ class GSQRefiner:
             }
         )
         if kept:
-            for path, c in codes.items():
-                fitted = _write_back(
-                    plan.weight_assignments[path], c, zero_points[path]
-                )
+            for path in codes:
                 # every path of a tied weight, so the adapter keeps the tie
                 for alias, first in tied.items():
                     if first == tied[path]:
-                        plan.weight_assignments[alias] = fitted
+                        plan.weight_assignments[alias] = fitted[path]

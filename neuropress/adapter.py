@@ -214,13 +214,7 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
             precision_column_layout,
         )
 
-        if not isinstance(weight.scheme, QSchemeGroup):
-            raise ValueError("Mixed linear assignment requires panel schemes")
-        buckets = {}
-        for panel in weight.scheme.panels:
-            if not isinstance(panel.qscheme, ZpScaleScheme) or panel.region.dim != 1:
-                raise ValueError("Mixed linear requires affine column panels")
-            buckets.setdefault(panel.qscheme.nbits, []).append(panel)
+        buckets = WeightAssignmentAdapter._bit_buckets(weight)
         precisions, permutation, sizes = precision_column_layout(
             {
                 bits: [(p.region.start, p.region.end) for p in panels]
@@ -248,20 +242,22 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
         return MixedPrecisionLinear(perm, sub_linears, sizes, precisions, bias)
 
     @staticmethod
-    def _mixed_branch(
-        path: str,
-        panels: list[Any],
-        bits: int,
-        out_features: int,
-        weight: QuantizedWeight,
-        kept_float: dict[str, str],
-    ) -> nn.Linear:
-        from .transforms.weight_only import (
-            Q4_X_GROUP_SIZE,
-            _affine_from_assignment,
-            _q4_0_from_assignment,
-        )
+    def _bit_buckets(weight: QuantizedWeight) -> dict[int, list[Any]]:
+        """The column panels of a mixed *weight*, by bit width."""
+        if not isinstance(weight.scheme, QSchemeGroup):
+            raise ValueError("Mixed linear assignment requires panel schemes")
+        buckets: dict[int, list[Any]] = {}
+        for panel in weight.scheme.panels:
+            if not isinstance(panel.qscheme, ZpScaleScheme) or panel.region.dim != 1:
+                raise ValueError("Mixed linear requires affine column panels")
+            buckets.setdefault(panel.qscheme.nbits, []).append(panel)
+        return buckets
 
+    @staticmethod
+    def _branch(
+        panels: list[Any], bits: int, weight: QuantizedWeight
+    ) -> tuple[list[int], QuantizedWeight]:
+        """The columns of one bit width's *panels*, and their own assignment."""
         columns = [c for p in panels for c in range(p.region.start, p.region.end)]
         codes = weight.codes[:, columns]
         scales = torch.cat([p.qscheme.scale for p in panels], dim=2)
@@ -274,19 +270,40 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
             [codes.shape[0], 1, len(columns) // width, width],
             list(scales.shape),
         )
-        sub = QuantizedWeight(codes, scheme, weight.dtype)
+        return columns, QuantizedWeight(codes, scheme, weight.dtype)
+
+    @staticmethod
+    def _pack_branch(sub: QuantizedWeight, bits: int, path: str) -> Any:
+        """Pack one bit width's assignment, raising where the packer refuses it."""
+        from .transforms.weight_only import (
+            Q4_X_GROUP_SIZE,
+            _affine_from_assignment,
+            _q4_0_from_assignment,
+        )
+
+        assert isinstance(sub.scheme, ZpScaleScheme)
+        width = sub.scheme.calibration_data_shape[-1]
         aligned = width % Q4_X_GROUP_SIZE == 0
+        if bits == 4 and aligned and torch.all(sub.scheme.zero_point == 8):
+            return _q4_0_from_assignment(sub, path, packed=True)
+        q = _affine_from_assignment(
+            sub, path, nbits=bits, block_size=Q4_X_GROUP_SIZE if aligned else width
+        )
+        q.export_as_float = True
+        return q
+
+    @staticmethod
+    def _mixed_branch(
+        path: str,
+        panels: list[Any],
+        bits: int,
+        out_features: int,
+        weight: QuantizedWeight,
+        kept_float: dict[str, str],
+    ) -> nn.Linear:
+        columns, sub = WeightAssignmentAdapter._branch(panels, bits, weight)
         try:
-            if bits == 4 and aligned and torch.all(zeros == 8):
-                q = _q4_0_from_assignment(sub, path, packed=True)
-            else:
-                q = _affine_from_assignment(
-                    sub,
-                    path,
-                    nbits=bits,
-                    block_size=Q4_X_GROUP_SIZE if aligned else width,
-                )
-                q.export_as_float = True
+            q = WeightAssignmentAdapter._pack_branch(sub, bits, path)
         except (T2NErrorImpossibleQuantization, ValueError) as exc:
             LOGGER.error("'%s' keeps its selected values as float: %s", path, exc)
             kept_float[path] = str(exc)
@@ -300,6 +317,54 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
             linear.weight, q, enforce_tensor_consistency=False
         )
         return linear
+
+
+def _decoded(weight: Any) -> torch.Tensor:
+    """A materialized weight as a plain tensor (QTensors decompress)."""
+    from torch_to_nnef.tensor.quant import QTensor
+
+    if isinstance(weight, QTensor):
+        return weight.decompress()
+    return weight
+
+
+def installed_weight(
+    weight: QuantizedWeight, name: str, module: nn.Module
+) -> tuple[torch.Tensor, bool]:
+    """The dense weight :class:`WeightAssignmentAdapter` gives *module* for *weight*.
+
+    It packs *weight* exactly as the adapter does, a mixed one per bit width,
+    and decodes the result, so the values are what the export ships. Where the
+    packer refuses it, the adapter keeps the values at full precision, and so
+    does this. Nothing is logged or recorded.
+
+    Returns:
+        ``(weight, packed)``; *packed* is false where any part fell back to
+        full precision.
+    """
+    weight = weight.on_scheme_device()
+    if isinstance(weight.scheme, QSchemeGroup) and isinstance(module, nn.Linear):
+        dense = weight.dequantize().clone()
+        packed = True
+        buckets = WeightAssignmentAdapter._bit_buckets(weight)
+        for bits, panels in buckets.items():
+            panels = sorted(panels, key=lambda p: p.region.start)
+            columns, sub = WeightAssignmentAdapter._branch(panels, bits, weight)
+            try:
+                q = WeightAssignmentAdapter._pack_branch(sub, bits, name)
+            except (T2NErrorImpossibleQuantization, ValueError):
+                packed = False
+                q = sub.dequantize()
+            branch = _decoded(q).reshape(dense.shape[0], len(columns))
+            dense[:, columns] = branch.to(dense.dtype)
+        return dense, packed
+    try:
+        result = WeightAssignmentAdapter._materialize(weight, name)
+    except (T2NErrorImpossibleQuantization, ValueError):
+        return weight.dequantize(), False
+    if result is None:
+        return weight.dequantize(), True
+    return _decoded(result), True
 
 
 class CompositeAdapter(ModuleQuantizationAdapter):

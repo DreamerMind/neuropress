@@ -216,7 +216,8 @@ logged and recorded in the block's `kept_float` as "in no explicit stage".
 When blocks differ (hybrid attention layers, dense first layers of an MoE),
 `stages` and `GSQRefiner(groups=...)` also take a mapping from block-name
 patterns (`fnmatch`, first match wins) to that block's value. A block that no
-pattern matches is refused, and `()` as a block's groups fits nothing there:
+pattern matches is refused. `()` as a block's stages keeps the block float (its
+targets recorded in `kept_float`), and as its groups fits nothing there:
 
 ```python
 stages = {
@@ -229,7 +230,8 @@ A `refiner` (any object with the `BlockRefiner.refine` method) is called for
 each stage after the estimator and before the adapter, and needs
 `input_source="sequential"`. It receives the block (stage targets still float,
 earlier stages adapted), the stage's plan, the student input batches, a
-callable returning the frozen float block, and the forward device, and edits
+callable returning the frozen float block, and the forward device; with an
+`inference_model`, both the block and the float block are its views, and edits
 the plan in place. The adapter then applies the edited plan as usual, so the
 storage format does not change. `QuantizationPipeline.run(refine_plan=...)` is
 the same hook for one pipeline run.
@@ -288,16 +290,15 @@ output with the quantized attention in place. A group whose fitted codes do not
 lower its objective on the calibration batches keeps its starting codes
 (`keep_better=True`), unless the starting loss is not finite and the fitted
 one is; a fit whose loss is not finite is never kept, even with
-`keep_better=False`. Losses are measured with the scales the export stores:
-packed formats keep f16 scales, so fitted scales are rounded to f16. A group
-whose f16 scale underflows is judged as zero, as the packer stores it, and a
-scale whose largest level would decode beyond the f16 range makes the loss
-infinite, as the packer refuses it (so does a negative scale). A neighbour the
-packer refuses is judged at full precision, as the adapter then keeps it float
-(for a mixed-precision neighbour, per bit width, as the adapter packs it). So
-are GPTQ codes the packer refuses for a target: a fit is kept only if it beats
-the full-precision layer the export would otherwise ship. A starting scale
-beyond the f16 range starts the fit at the largest f16. A group whose starting
+`keep_better=False`. Losses are measured on the weights the export ships:
+every planned weight, the fitted ones included, goes through the adapter's own
+packing (`adapter.installed_weight`) and is decoded, so f16 scale rounding,
+groups the packer stores as zero, and mixed-precision panels packed per bit
+width all count as they will at inference. Where the packer refuses a weight,
+the adapter keeps it at full precision, and so does the judging: such a
+neighbour, or a target's GPTQ start, is used at full precision, so a fit is
+kept only if it beats what the export would otherwise ship. Fitted codes the
+packer refuses would ship as a float layer and are never kept. A group whose starting
 scale is zero keeps it. GSQ needs one scale per weight
 row and group; a per-tensor scheme is refused. A tied weight is fitted once, and the fitted codes go to every path that
 shares it, so the tie holds; two groups that share a tied weight are refused.
