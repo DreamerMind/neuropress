@@ -1222,3 +1222,16 @@ def test_an_entry_the_adapter_installs_nothing_for_keeps_the_module_weight():
 def test_stages_given_as_a_generator_are_kept():
     runner = BlockQuantizationPipeline(_recipe(), stages=(s for s in STAGES))
     assert runner.stages == STAGES
+
+
+def test_a_module_under_two_names_is_found_under_either():
+    block = _Block()
+    block.other = block.up  # one module, two names
+    refiner = GSQRefiner((GSQGroup(("other", "down")),))
+    refiner._check_paths(block, refiner.groups)
+
+
+def test_a_target_without_a_weight_is_refused_by_name():
+    refiner = GSQRefiner((GSQGroup(("mix",)),))
+    with pytest.raises(ValueError, match="'mix' has no weight"):
+        refiner._check_paths(_Block(), refiner.groups)

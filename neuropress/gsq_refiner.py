@@ -280,12 +280,23 @@ class GSQRefiner:
         return tuple(for_block(self.groups, name, "GSQ groups"))
 
     def _check_paths(self, block: nn.Module, groups: tuple[GSQGroup, ...]) -> None:
-        """Fail on a group path the block does not have, rather than skip it."""
-        modules = dict(block.named_modules())
+        """Fail on a group path the block does not have, rather than skip it.
+
+        Paths resolve one by one, so a module registered under two names is
+        found under either; a target must also have a weight to fit.
+        """
         for group in groups:
             for path in (*group.targets, group.objective):
-                if path not in modules:
-                    raise ValueError(f"GSQ group path {path!r} is not in the block")
+                try:
+                    module = block.get_submodule(path)
+                except AttributeError:
+                    raise ValueError(
+                        f"GSQ group path {path!r} is not in the block"
+                    ) from None
+                if path in group.targets and not isinstance(
+                    getattr(module, "weight", None), torch.Tensor
+                ):
+                    raise ValueError(f"GSQ target {path!r} has no weight to fit")
 
     def refine(
         self,
