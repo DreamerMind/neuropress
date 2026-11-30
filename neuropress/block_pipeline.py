@@ -164,15 +164,21 @@ def for_block(choice: Any, name: str, what: str) -> Any:
 
 def _checked_stages(stages: Any) -> tuple[tuple[str, ...], ...]:
     """*stages* as a tuple of tuples, refusing a malformed schedule."""
-    if isinstance(stages, str) or any(isinstance(s, str) for s in stages):
-        raise ValueError(
-            "stages is a tuple of stages, each a tuple of module paths "
-            '(stages=(("a", "b"),)), not a tuple of paths'
-        )
+    flat_paths = ValueError(
+        "stages is a tuple of stages, each a tuple of module paths "
+        '(stages=(("a", "b"),)), not a tuple of paths'
+    )
+    if isinstance(stages, str):
+        raise flat_paths
+    # materialized first, so that checking a one-shot iterable does not use it up
+    stages = tuple(stages)
+    if any(isinstance(s, str) for s in stages):
+        raise flat_paths
+    stages = tuple(tuple(stage) for stage in stages)
     flat = [path for stage in stages for path in stage]
     if not stages or not all(stages) or len(set(flat)) != len(flat):
         raise ValueError("Stages must be nonempty with distinct module paths")
-    return tuple(tuple(stage) for stage in stages)
+    return stages
 
 
 def _estimator_targets(estimator: Any) -> list[str] | None:
@@ -553,13 +559,15 @@ class BlockQuantizationPipeline:
             # and need a frozen copy, taken now (before stage one adapts
             # anything) but only if one of them will pair; it is copied in host
             # memory and reaches the forward device only for stages that pair.
-            # A refiner compares with the float block at every stage.
-            if self.refiner is not None or self._later_stages_pair(model, stages):
+            # A refiner compares with the float block at every stage; a block
+            # that runs no stages gives it nothing to refine.
+            refining = self.refiner is not None and bool(stages)
+            if refining or self._later_stages_pair(model, stages):
                 model.cpu()
                 teacher = copy.deepcopy(model)
             if explicit is not None:
                 plan.kept_float.update(self._outside_stages(model, explicit))
-            if self.refiner is not None:
+            if refining:
                 _refiner_hook(self.refiner, "start", name)
             for index, stage in enumerate(stages):
                 observed = self._inference_view(model)
@@ -599,7 +607,7 @@ class BlockQuantizationPipeline:
                 observed = None
                 if teacher is not None:
                     teacher.cpu()
-            if self.refiner is not None:
+            if refining:
                 _refiner_hook(self.refiner, "finish", name)
             observed = self._inference_view(model)
             student_outputs = self._forward(observed, student)

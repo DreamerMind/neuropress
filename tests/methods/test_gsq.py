@@ -1137,3 +1137,88 @@ def test_a_block_mapped_to_no_stages_stays_float():
     (result,) = runner.run([("first", block)], _batches(2))
     assert set(result.kept_float) == {"attn.v", "attn.o", "up", "down"}
     assert torch.equal(result.model.up.weight, weight)
+
+
+def test_a_block_mapped_to_no_stages_stays_float_under_a_refiner():
+    refiner = GSQRefiner(GROUPS, GSQConfig(epochs=1, batch_size=2))
+    runner = BlockQuantizationPipeline(
+        _recipe(), stages={"first": (), "*": STAGES}, refiner=refiner
+    )
+    (result,) = runner.run([("first", _Block().eval())], _batches(2))
+    assert set(result.kept_float) == {"attn.v", "attn.o", "up", "down"}
+    assert refiner.history == []
+
+
+def _refined_with(refiner, change):
+    """Run *refiner* on the tied block, *change* editing each plan first."""
+    refine = refiner.refine
+    plans = []
+
+    def spy(block, plan, *args, **kwargs):
+        change(plan)
+        refine(block, plan, *args, **kwargs)
+        plans.append(plan)
+
+    refiner.refine = spy
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=TIED_STAGES, refiner=refiner
+    )
+    list(runner.run([("b", _tied_block())], _batches(2)))
+    return plans
+
+
+def test_a_tied_path_with_its_own_entry_keeps_it():
+    from dataclasses import replace
+
+    refiner = GSQRefiner(
+        (GSQGroup(("up", "down")),),
+        GSQConfig(epochs=1, batch_size=2),
+        keep_better=False,
+    )
+    own = {}
+
+    def split(plan):
+        # the adapter gives a tied path with an entry of its own its own tensor
+        own["alias"] = plan.weight_assignments["alias"] = replace(
+            plan.weight_assignments["alias"]
+        )
+
+    (plan,) = _refined_with(refiner, split)
+    assert refiner.history[0]["kept"] is True
+    assert plan.weight_assignments["alias"] is own["alias"]
+    assert plan.weight_assignments["up"] is not own["alias"]
+
+
+def test_plan_keys_that_are_not_modules_are_skipped():
+    refiner = GSQRefiner(
+        (GSQGroup(("up", "down")),),
+        GSQConfig(epochs=1, batch_size=2),
+        keep_better=False,
+    )
+
+    def extra(plan):
+        plan.weight_assignments["absent"] = plan.weight_assignments["down"]
+
+    _refined_with(refiner, extra)
+    assert refiner.history[0]["kept"] is True
+
+
+def test_an_entry_the_adapter_installs_nothing_for_keeps_the_module_weight():
+    from neuropress.adapter import installed_weight
+    from neuropress.plan import QuantizedWeight
+
+    qw = QuantizedWeight(
+        torch.zeros(8, 64, dtype=torch.uint8),
+        _scalar(8, 64, [0.5, 0.5]),
+        torch.float32,
+        lambda weight, name: None,
+    )
+    linear = nn.Linear(64, 8, bias=False)
+    weight, packed = installed_weight(qw, "0", linear)
+    shipped, _ = _adapted_weight(linear, qw)
+    assert packed and torch.equal(weight, shipped)
+
+
+def test_stages_given_as_a_generator_are_kept():
+    runner = BlockQuantizationPipeline(_recipe(), stages=(s for s in STAGES))
+    assert runner.stages == STAGES

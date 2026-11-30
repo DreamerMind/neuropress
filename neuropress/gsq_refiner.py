@@ -88,13 +88,15 @@ def _primary(output: Any) -> torch.Tensor:
 
 
 def _call(model: nn.Module, params: Mapping[str, torch.Tensor], batch: Any) -> Any:
+    # Untied: each name gets only its own value, as the adapter gives each
+    # listed module its own tensor and leaves an unlisted tied sibling alone.
     if not params:
         return call_batch(model, batch)
     if isinstance(batch, dict):
-        return functional_call(model, params, (), batch)
+        return functional_call(model, params, (), batch, tie_weights=False)
     if isinstance(batch, list | tuple):
-        return functional_call(model, params, tuple(batch))
-    return functional_call(model, params, (batch,))
+        return functional_call(model, params, tuple(batch), tie_weights=False)
+    return functional_call(model, params, (batch,), tie_weights=False)
 
 
 def _objective_output(
@@ -151,17 +153,24 @@ def _dense(assignment: Any, name: str, module: nn.Module) -> torch.Tensor:
     return assignment
 
 
-def _tied_paths(block: nn.Module, paths: Any) -> dict[str, str]:
-    """Each of *paths*, mapped to the first of them that shares its weight.
+def _tied_paths(block: nn.Module, plan: QuantizationPlan) -> dict[str, str]:
+    """Each planned path, mapped to the first that the adapter installs alike.
 
-    Estimators give a tied alias its target's plan entry; a functional call
-    takes one value per tied weight, and the fitted entry goes to every path.
+    The adapter shares one installed tensor between paths with one weight and
+    one plan entry (estimators give a tied alias its target's entry); a tied
+    path with an entry of its own gets its own tensor, so it is not tied here.
+    Paths that are not modules with a weight are left out, as the adapter
+    skips them.
     """
-    first: dict[int, str] = {}
-    return {
-        path: first.setdefault(id(block.get_submodule(path).weight), path)
-        for path in paths
-    }
+    first: dict[tuple[int, int], str] = {}
+    tied = {}
+    for path, assignment in plan.weight_assignments.items():
+        try:
+            weight = block.get_submodule(path).weight
+        except AttributeError:
+            continue
+        tied[path] = first.setdefault((id(weight), id(assignment)), path)
+    return tied
 
 
 def _placement(block: nn.Module) -> dict[str, torch.device]:
@@ -301,7 +310,7 @@ class GSQRefiner:
         block_groups = self._groups(name)
         self._check_paths(block, block_groups)
         planned = set(plan.weight_assignments)
-        tied = _tied_paths(block, plan.weight_assignments)
+        tied = _tied_paths(block, plan)
         fitted_by: dict[str, tuple[str, ...]] = {}
         # Targets the estimator kept float stay float; the rest of the group
         # is still fitted around them.
@@ -386,20 +395,22 @@ class GSQRefiner:
     ) -> dict[str, torch.Tensor]:
         """Planned weights outside *exclude*, as the adapter will install them.
 
-        One value per tied weight (under its first path); a weight tied to an
-        excluded path is excluded too.
+        Each path gets its own value, installed once per tied weight; a path
+        tied to an excluded one is excluded too.
         """
         excluded = {tied[p] for p in exclude}
+        installed: dict[str, torch.Tensor] = {}
         fixed = {}
-        for path, qw in plan.weight_assignments.items():
-            if tied[path] in excluded or tied[path] != path:
+        for path, first in tied.items():
+            if first in excluded:
                 continue
-            module = block.get_submodule(path)
-            weight = module.weight
-            dense = _dense(qw, path, module)
-            fixed[f"{path}.weight"] = dense.reshape(weight.shape).to(
-                device, weight.dtype
-            )
+            if first not in installed:
+                module = block.get_submodule(first)
+                dense = _dense(plan.weight_assignments[first], first, module)
+                installed[first] = dense.reshape(module.weight.shape).to(
+                    device, module.weight.dtype
+                )
+            fixed[f"{path}.weight"] = installed[first]
         return fixed
 
     def _fit(
@@ -455,10 +466,16 @@ class GSQRefiner:
         # the host between uses, so it gives the fit its device memory back.
         reference.cpu()
 
+        aliases = {
+            path: [a for a, first in tied.items() if first == tied[path]]
+            for path in group.targets
+        }
+
         def loss(weights: Mapping[str, torch.Tensor], i: int) -> torch.Tensor:
             params = dict(fixed)
             for path, w in weights.items():
-                params[f"{path}.weight"] = w.to(dtypes[path])
+                for alias in aliases[path]:
+                    params[f"{alias}.weight"] = w.to(dtypes[path])
             out = _objective_output(
                 block, group.objective, params, move_batch(inputs[i], device)
             )
@@ -528,7 +545,6 @@ class GSQRefiner:
         )
         if kept:
             for path in codes:
-                # every path of a tied weight, so the adapter keeps the tie
-                for alias, first in tied.items():
-                    if first == tied[path]:
-                        plan.weight_assignments[alias] = fitted[path]
+                # every path sharing the entry, so the adapter keeps the tie
+                for alias in aliases[path]:
+                    plan.weight_assignments[alias] = fitted[path]

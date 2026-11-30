@@ -363,7 +363,8 @@ def installed_weight(
     except (T2NErrorImpossibleQuantization, ValueError):
         return weight.dequantize(), False
     if result is None:
-        return weight.dequantize(), True
+        # the adapter installs nothing: the module keeps the weight it has
+        return module.weight.detach(), True
     return _decoded(result), True
 
 

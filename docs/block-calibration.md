@@ -217,7 +217,8 @@ When blocks differ (hybrid attention layers, dense first layers of an MoE),
 `stages` and `GSQRefiner(groups=...)` also take a mapping from block-name
 patterns (`fnmatch`, first match wins) to that block's value. A block that no
 pattern matches is refused. `()` as a block's stages keeps the block float (its
-targets recorded in `kept_float`), and as its groups fits nothing there:
+targets recorded in `kept_float`, and no refiner runs on it), and as its groups
+fits nothing there:
 
 ```python
 stages = {
@@ -301,7 +302,10 @@ kept only if it beats what the export would otherwise ship. Fitted codes the
 packer refuses would ship as a float layer and are never kept. A group whose starting
 scale is zero keeps it. GSQ needs one scale per weight
 row and group; a per-tensor scheme is refused. A tied weight is fitted once, and the fitted codes go to every path that
-shares it, so the tie holds; two groups that share a tied weight are refused.
+shares it and its plan entry, so the tie holds; two groups that share a tied
+weight are refused. A tied path with a plan entry of its own gets its own
+tensor from the adapter, so GSQ judges it with its own packing and leaves its
+entry alone.
 `refiner.history` records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and
 the targets must have 2-D weights (linears); either mistake is refused rather
 than fitted. During a fit the calibration inputs and the cached float outputs
