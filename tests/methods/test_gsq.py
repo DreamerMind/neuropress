@@ -1099,3 +1099,58 @@ def test_a_block_no_pattern_matches_is_refused():
     runner = BlockQuantizationPipeline(_recipe(), stages=STAGES, refiner=refiner)
     with pytest.raises(ValueError, match="no GSQ groups pattern matches block 'b'"):
         list(runner.run([("b", _Block().eval())], _batches(2)))
+
+
+def test_a_start_scale_beyond_f16_starts_the_fit_at_the_largest_f16(monkeypatch):
+    import neuropress.gsq_refiner as gsq_refiner
+
+    assert gsq_refiner._stored_scale(torch.tensor([7e4, -7e4]), _Packed()).tolist() == [
+        65504.0,
+        -65504.0,
+    ]
+
+    class Huge(GSQRefiner):
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            qw = plan.weight_assignments["attn.o"]
+            scale = qw.scheme.scale.clone()
+            scale[0] = 7e4
+            plan.weight_assignments["attn.o"] = replace(
+                qw, scheme=gsq_refiner._with_scale(qw.scheme, scale)
+            )
+            super().refine(block, plan, batches, teacher, device=device, name=name)
+
+    refiner = Huge(
+        (GSQGroup(("attn.v", "attn.o"), objective="mix"),),
+        GSQConfig(epochs=2, batch_size=2),
+    )
+    runner = BlockQuantizationPipeline(
+        _recipe(nbits=4, transform="q4_0"), stages=(STAGES[0],), refiner=refiner
+    )
+    list(runner.run([("b", _Block().eval())], _batches(2)))
+    assert all(math.isfinite(v) for v in refiner.history[0]["train_loss"])
+
+
+def test_a_mixed_neighbour_is_rounded_per_bit_width_as_the_adapter_packs_it():
+    from neuropress.gsq_refiner import _installed_scheme
+    from neuropress.qscheme import QSchemeGroup, ZpScaleScheme
+    from neuropress.qscheme.group import PanelSpec, TensorSlice
+
+    def panel(start, nbits, scale):
+        scheme = ZpScaleScheme(
+            zero_point=torch.full((4, 1, 1, 1), float(2 ** (nbits - 1))),
+            scale=torch.full((4, 1, 1, 1), scale),
+            nbits=nbits,
+            calibration_data_shape=[4, 1, 1, 32],
+            qscheme_data_shape=[4, 1, 1, 1],
+        )
+        region = TensorSlice(dim=1, start=start, end=start + 32)
+        return PanelSpec(region=region, qscheme=scheme)
+
+    group = QSchemeGroup(
+        panels=[panel(0, 3, 0.1234567), panel(32, 4, 7e4), panel(64, 4, 0.1234567)]
+    )
+    low, refused, kept = (p.qscheme.scale for p in _installed_scheme(group).panels)
+    torch.testing.assert_close(low, low.half().float(), rtol=0, atol=0)
+    # the 4-bit branch is refused as a whole, so both its panels stay f32
+    assert refused.flatten()[0] == 7e4
+    assert kept.flatten()[0] == torch.tensor(0.1234567)

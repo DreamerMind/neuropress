@@ -226,24 +226,24 @@ stages = {
 ```
 
 A `refiner` (any object with the `BlockRefiner.refine` method) is called for
-each stage after the estimator and before the adapter. A refiner may also
-define `start(name)` and `finish(name)`, called before the block's first stage
-and after its last; `GSQRefiner` uses them to refuse a group that no stage
-planned (outside the block pipeline, call them yourself around a block's
-stages). An estimator whose targets cannot be listed gets a warning that targets
-in no stage go unreported. With a `checkpoint_dir`, the refiner's
-`fingerprint()` (or else its `repr`) is part of each block's checkpoint key, so
-a refiner with neither (a plain class's repr holds a memory address) is refused.
-Resumed blocks skip the refiner, so `GSQRefiner.history` lists only the blocks
-fitted in the current process. It receives the block
-(stage targets still float, earlier stages adapted), the stage's plan, the
-student input batches, a callable returning the frozen float block, and the
-forward device, and edits the plan in place. The adapter then applies the
-edited plan as usual, so the storage format does not change. A refiner needs
-`input_source="sequential"`; its fingerprint (see above) is part of the
-checkpoint's.
-`QuantizationPipeline.run(refine_plan=...)` is the same hook for one pipeline
-run.
+each stage after the estimator and before the adapter, and needs
+`input_source="sequential"`. It receives the block (stage targets still float,
+earlier stages adapted), the stage's plan, the student input batches, a
+callable returning the frozen float block, and the forward device, and edits
+the plan in place. The adapter then applies the edited plan as usual, so the
+storage format does not change. `QuantizationPipeline.run(refine_plan=...)` is
+the same hook for one pipeline run.
+
+A refiner may also define `start(name)` and `finish(name)`, called before the
+block's first stage and after its last; `GSQRefiner` uses them to refuse a
+group that no stage planned (outside the block pipeline, call them yourself
+around a block's stages). An estimator whose targets cannot be listed gets a
+warning that targets in no stage go unreported.
+
+With a `checkpoint_dir`, the refiner's `fingerprint()` (or else its `repr`) is
+part of each block's checkpoint key, so a refiner with neither (a plain class's
+repr holds a memory address) is refused. Resumed blocks skip the refiner, so
+`GSQRefiner.history` lists only the blocks fitted in the current process.
 
 ### GSQ
 
@@ -293,10 +293,12 @@ packed formats keep f16 scales, so fitted scales are rounded to f16. A group
 whose f16 scale underflows is judged as zero, as the packer stores it, and a
 scale whose largest level would decode beyond the f16 range makes the loss
 infinite, as the packer refuses it (so does a negative scale). A neighbour the
-packer refuses is judged at full precision, as the adapter then keeps it float.
-GPTQ codes the packer refuses for a target are judged infinite, so any finite
-fit replaces them, quantizing a layer the export would have kept float. A
-group whose starting scale is zero keeps it. GSQ needs one scale per weight
+packer refuses is judged at full precision, as the adapter then keeps it float
+(for a mixed-precision neighbour, per bit width, as the adapter packs it). So
+are GPTQ codes the packer refuses for a target: a fit is kept only if it beats
+the full-precision layer the export would otherwise ship. A starting scale
+beyond the f16 range starts the fit at the largest f16. A group whose starting
+scale is zero keeps it. GSQ needs one scale per weight
 row and group; a per-tensor scheme is refused. A tied weight is fitted once, and the fitted codes go to every path that
 shares it, so the tie holds; two groups that share a tied weight are refused.
 `refiner.history` records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and

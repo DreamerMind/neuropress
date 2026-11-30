@@ -144,15 +144,38 @@ def _dense(assignment: Any) -> torch.Tensor:
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
-        # As packed: the GPTQ grid may hold f32 scales the export rounds. A
-        # scheme the packer refuses is installed at full precision instead
-        # (the adapter keeps it float), so it is judged that way.
-        if _stores_f16(assignment) and _packable(assignment.scheme):
-            assignment = replace(assignment, scheme=_f16_scheme(assignment.scheme))
+        if _stores_f16(assignment):
+            assignment = replace(
+                assignment, scheme=_installed_scheme(assignment.scheme)
+            )
         return assignment.dequantize()
     if isinstance(assignment, QTensor):
         return assignment.decompress()
     return assignment
+
+
+def _installed_scheme(scheme: Any) -> Any:
+    """A packed plan's *scheme* as the adapter installs it.
+
+    The GPTQ grid may hold f32 scales the export rounds to f16. What the
+    packer refuses stays at full precision instead (the adapter keeps it
+    float): the whole weight, or for a mixed one each bit width's branch, as
+    the adapter packs the panels of one bit width together.
+    """
+    if isinstance(scheme, QSchemeGroup):
+        refused = {
+            getattr(p.qscheme, "nbits", None)
+            for p in scheme.panels
+            if not _packable(p.qscheme)
+        }
+        panels = [
+            panel
+            if getattr(panel.qscheme, "nbits", None) in refused
+            else panel.model_copy(update={"qscheme": _f16_scheme(panel.qscheme)})
+            for panel in scheme.panels
+        ]
+        return scheme.model_copy(update={"panels": panels})
+    return _f16_scheme(scheme) if _packable(scheme) else scheme
 
 
 def _f16_scheme(scheme: Any) -> Any:
@@ -202,13 +225,15 @@ def _stored_scale(scale: torch.Tensor, qw: QuantizedWeight) -> torch.Tensor:
     that underflows: it keeps its value below the f16 range, so the packer
     stores its group as zero, as it does for GPTQ plans (the group is judged
     at zero, see :func:`_shipped_scale`). The min-max estimator lifts such
-    scales to the smallest f16 itself; GSQ refines GPTQ codes.
+    scales to the smallest f16 itself; GSQ refines GPTQ codes. One beyond the
+    f16 range becomes the largest f16, so a fit can start from it rather than
+    from inf (it is still judged refused, see :func:`_shipped_scale`).
     """
     dtype = qw.scheme.scale.dtype
     if not _stores_f16(qw):
         return scale.to(dtype)
-    rounded = scale.to(torch.float16)
-    return torch.where(rounded == 0, scale, rounded.to(scale.dtype)).to(dtype)
+    rounded = scale.to(torch.float16).to(scale.dtype).clamp(-_F16_MAX, _F16_MAX)
+    return torch.where(rounded == 0, scale, rounded).to(dtype)
 
 
 def _shipped_scale(
@@ -589,8 +614,9 @@ class GSQRefiner:
             )
         # On a tie the GPTQ codes stay: fitted codes that change nothing
         # measurable are only noise.
-        # A non-finite start (an overflow at the GPTQ codes) loses to any
-        # finite fit; a non-finite fit never wins.
+        # A non-finite start (a start the packer refuses is judged at full
+        # precision, so an overflow in the forward itself) loses to any finite
+        # fit; a non-finite fit never wins.
         kept = math.isfinite(final) and (
             not self.keep_better or not math.isfinite(start) or final < start
         )
