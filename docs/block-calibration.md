@@ -237,15 +237,23 @@ the plan in place. The adapter then applies the edited plan as usual, so the
 storage format does not change. `QuantizationPipeline.run(refine_plan=...)` is
 the same hook for one pipeline run.
 
+The plan a refiner leaves must stay inside the stage, like the estimator's
+(without stages, inside what the estimator selected): an entry for a path
+outside it is refused.
+
 A refiner may also define `start(name)` and `finish(name)`, called before the
 block's first stage and after its last; `GSQRefiner` uses them to refuse a
 group that no stage planned (outside the block pipeline, call them yourself
 around a block's stages). An estimator whose targets cannot be listed gets a
-warning that targets in no stage go unreported.
+warning that targets in no stage go unreported. A refiner may also define
+`needs_teacher(name)`; when it returns `False` (a `GSQRefiner` block whose
+groups are `()`), the block pipeline takes no float copy of that block for it.
 
-With a `checkpoint_dir`, the refiner's `fingerprint()` (or else its `repr`) is
-part of each block's checkpoint key, so a refiner with neither (a plain class's
-repr holds a memory address) is refused. Resumed blocks skip the refiner, so
+With a `checkpoint_dir`, the refiner's `fingerprint(name)` (or `fingerprint()`,
+or else its `repr`) is part of block *name*'s checkpoint key, so a refiner with
+none of them (a plain class's repr holds a memory address) is refused.
+`GSQRefiner.fingerprint(name)` holds only that block's groups, so editing the
+groups of one block pattern leaves the other blocks' checkpoints valid. Resumed blocks skip the refiner, so
 `GSQRefiner.history` lists only the blocks fitted in the current process.
 
 ### GSQ
@@ -301,9 +309,12 @@ neighbour, or a target's GPTQ start, is used at full precision, so a fit is
 kept only if it beats what the export would otherwise ship. Fitted codes the
 packer refuses would ship as a float layer and are never kept. A group whose starting
 scale is zero keeps it. GSQ needs one scale per weight
-row and group; a per-tensor scheme is refused. A tied weight is fitted once, and the fitted codes go to every path that
-shares it and its plan entry, so the tie holds; two groups that share a tied
-weight are refused. A tied path with a plan entry of its own gets its own
+row and group; a per-tensor scheme is refused. Paths that share a plan entry share one installed tensor in the adapter,
+whether or not their weights were tied, so GSQ fits them once and the fitted
+codes go to every one of them; two groups that share such a weight are refused.
+An entry whose destination installs nothing leaves each module its own weight,
+so only paths that already share a weight are tied then. A module listed under
+two names with two different entries is refused, by GSQ and by the adapter. A tied path with a plan entry of its own gets its own
 tensor from the adapter, so GSQ judges it with its own packing and leaves its
 entry alone.
 `refiner.history` records the loss before and after each fit. A group's objective must be downstream of every one of its targets, and

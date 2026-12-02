@@ -241,8 +241,8 @@ def test_planned_weights_outside_groups_are_used_quantized():
     calls = []
     original = refiner._fixed_weights
 
-    def spy(block, plan, exclude, device, tied):
-        fixed = original(block, plan, exclude, device, tied)
+    def spy(block, plan, exclude, device, tied, memo):
+        fixed = original(block, plan, exclude, device, tied, memo)
         calls.append(set(fixed))
         return fixed
 
@@ -653,6 +653,25 @@ def test_a_non_finite_fit_is_never_kept(monkeypatch):
 def test_a_bare_string_of_targets_is_refused():
     with pytest.raises(ValueError, match="tuple of module paths"):
         GSQRefiner((GSQGroup("mlp.down_proj"),))
+
+
+def test_malformed_targets_and_groups_are_refused_by_form():
+    with pytest.raises(ValueError, match="tuple of module paths"):
+        GSQGroup(None)
+    with pytest.raises(ValueError, match="at least one target"):
+        GSQGroup(())
+    with pytest.raises(ValueError, match="not a single group"):
+        GSQRefiner(GSQGroup(("up",)))
+    with pytest.raises(ValueError, match="not a single group"):
+        GSQRefiner({"layers.*": GSQGroup(("up",))})
+    with pytest.raises(ValueError, match="must all be GSQGroup"):
+        GSQRefiner(("up", "down"))
+    with pytest.raises(ValueError, match="not None"):
+        GSQRefiner({"layers.*": None})
+    with pytest.raises(ValueError, match=r"module paths \(str\)"):
+        GSQGroup([["up"]])
+    with pytest.raises(ValueError, match="distinct targets"):
+        GSQRefiner((GSQGroup(("up",)), GSQGroup(("up", "down"))))
 
 
 def test_the_start_is_judged_as_the_export_decodes_it(monkeypatch):
@@ -1092,9 +1111,10 @@ def test_fitted_codes_the_packer_refuses_are_never_kept(monkeypatch):
     calls = []
 
     def refuse_the_fit(qw, name, module):
+        # the start is packed once for the stage, so every call is a fit
         calls.append(name)
         weight, _ = install(qw, name, module)
-        return weight, len(calls) == 1  # the start packs, the fit does not
+        return weight, False
 
     monkeypatch.setattr(gsq_refiner, "installed_weight", refuse_the_fit)
     refiner = GSQRefiner(
@@ -1105,7 +1125,8 @@ def test_fitted_codes_the_packer_refuses_are_never_kept(monkeypatch):
     runner = BlockQuantizationPipeline(_recipe(), stages=(STAGES[0],), refiner=refiner)
     list(runner.run([("b", _Block().eval())], _batches(2)))
     (record,) = refiner.history
-    assert record["kept"] is False and record["fitted_loss"] == math.inf
+    assert calls and record["kept"] is False and record["fitted_loss"] == math.inf
+    assert math.isfinite(record["start_loss"])
 
 
 def test_the_refiner_teacher_runs_through_the_inference_view():
@@ -1149,8 +1170,11 @@ def test_a_block_mapped_to_no_stages_stays_float_under_a_refiner():
     assert refiner.history == []
 
 
-def _refined_with(refiner, change):
-    """Run *refiner* on the tied block, *change* editing each plan first."""
+def _refined_with(refiner, change, after=None):
+    """Run *refiner* on the tied block, *change* editing each plan first.
+
+    *after* undoes, before the stage check, keys *change* added outside it.
+    """
     refine = refiner.refine
     plans = []
 
@@ -1158,6 +1182,8 @@ def _refined_with(refiner, change):
         change(plan)
         refine(block, plan, *args, **kwargs)
         plans.append(plan)
+        if after is not None:
+            after(plan)
 
     refiner.refine = spy
     runner = BlockQuantizationPipeline(
@@ -1189,6 +1215,372 @@ def test_a_tied_path_with_its_own_entry_keeps_it():
     assert plan.weight_assignments["up"] is not own["alias"]
 
 
+def test_a_block_with_no_groups_takes_no_float_copy(monkeypatch):
+    import copy
+
+    import neuropress.block_pipeline as block_pipeline
+
+    copies = []
+    deepcopy = copy.deepcopy
+
+    def counting(obj, *args, **kwargs):
+        if isinstance(obj, nn.Module):
+            copies.append(obj)
+        return deepcopy(obj, *args, **kwargs)
+
+    monkeypatch.setattr(block_pipeline.copy, "deepcopy", counting)
+    refiner = GSQRefiner({"b": ()}, GSQConfig(epochs=1, batch_size=2))
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=(STAGES[0],), refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert copies == []
+    assert refiner.history == []
+
+
+def test_the_statistics_are_freed_before_the_refiner_runs(monkeypatch):
+    import gc
+    import weakref
+
+    import neuropress.pipeline as pipeline
+
+    made = []
+
+    class Tracked(pipeline.StatisticsRegistry):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(weakref.ref(self))
+
+    monkeypatch.setattr(pipeline, "StatisticsRegistry", Tracked)
+    refiner = GSQRefiner(GROUPS, GSQConfig(epochs=1, batch_size=2))
+    alive = []
+    refine = refiner.refine
+
+    def spy(*args, **kwargs):
+        gc.collect()
+        alive.append([r for r in made if r() is not None])
+        refine(*args, **kwargs)
+
+    refiner.refine = spy
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert len(alive) == len(STAGES)
+    assert all(not stage for stage in alive)
+
+
+def _entry(destination=None):
+    from neuropress.plan import QuantizedWeight
+
+    codes = torch.randint(0, 16, (64, 64), dtype=torch.uint8)
+    return QuantizedWeight(
+        codes, _scalar(64, 64, [0.1, 0.2]), torch.float32, destination
+    )
+
+
+def test_an_entry_installing_nothing_ties_only_shared_weights():
+    from neuropress.gsq_refiner import _tied_paths
+    from neuropress.plan import QuantizationPlan
+
+    block = _Block()
+    nothing = _entry(destination=lambda weight, name: None)
+    plan = QuantizationPlan(weight_assignments={"attn.v": nothing, "attn.o": nothing})
+    # each module keeps its own float weight, so they are not one weight
+    assert _tied_paths(block, plan) == {"attn.v": "attn.v", "attn.o": "attn.o"}
+    shared = _entry()
+    plan = QuantizationPlan(weight_assignments={"attn.v": shared, "attn.o": shared})
+    assert _tied_paths(block, plan) == {"attn.v": "attn.v", "attn.o": "attn.v"}
+
+
+def test_a_module_under_two_names_with_two_entries_is_refused():
+    from neuropress.adapter import WeightAssignmentAdapter
+    from neuropress.gsq_refiner import _tied_paths
+    from neuropress.plan import QuantizationPlan
+
+    block = _Block()
+    block.other = block.attn.v  # one module, two names
+    plan = QuantizationPlan(weight_assignments={"attn.v": _entry(), "other": _entry()})
+    with pytest.raises(ValueError, match="takes one entry"):
+        _tied_paths(block, plan)
+    with pytest.raises(ValueError, match="takes one entry"):
+        WeightAssignmentAdapter().apply(block, plan)
+    one = _entry()
+    plan = QuantizationPlan(weight_assignments={"attn.v": one, "other": one})
+    assert _tied_paths(block, plan) == {"attn.v": "attn.v", "other": "attn.v"}
+
+
+def test_a_refiner_assigning_outside_the_stage_is_refused():
+    class Eager:
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            plan.weight_assignments["down"] = next(
+                iter(plan.weight_assignments.values())
+            )
+
+        def __repr__(self):
+            return "Eager()"
+
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=Eager()
+    )
+    with pytest.raises(ValueError, match="Refiner assignments escape"):
+        list(runner.run([("b", _Block())], _batches(2)))
+
+
+def test_a_block_checkpoint_depends_only_on_its_own_groups():
+    from neuropress.block_pipeline import _refiner_fingerprint
+
+    def key(groups, name):
+        return _refiner_fingerprint(GSQRefiner(groups, GSQConfig(epochs=1)), name)
+
+    before = {"layers.0": (), "*": GROUPS}
+    after = {"layers.0": (GSQGroup(("up",)),), "*": GROUPS}
+    assert key(before, "layers.1") == key(after, "layers.1")
+    assert key(before, "layers.0") != key(after, "layers.0")
+    # every other setting still enters it
+    assert _refiner_fingerprint(
+        GSQRefiner(GROUPS, GSQConfig(epochs=1)), "b"
+    ) != _refiner_fingerprint(GSQRefiner(GROUPS, GSQConfig(epochs=2)), "b")
+    assert _refiner_fingerprint(
+        GSQRefiner(GROUPS, keep_better=True), "b"
+    ) != _refiner_fingerprint(GSQRefiner(GROUPS, keep_better=False), "b")
+
+
+def test_restoring_placement_keeps_a_packed_weight_packed():
+    from torch_to_nnef.tensor.quant import QTensor
+
+    from neuropress.adapter import WeightAssignmentAdapter
+    from neuropress.calibration.probe import StatisticsRegistry
+    from neuropress.estimator_configs import MinMaxZpWeightEstimatorConfig
+    from neuropress.gsq_refiner import _restore
+
+    model = nn.Module()
+    model.embed = nn.Embedding(16, 64)
+    estimator = MinMaxZpWeightEstimatorConfig(
+        nbits=4, group_size=32, weight_transform="q4_0_packed"
+    ).build()
+    estimator.prepare(model)
+    registry = StatisticsRegistry()
+    registry.register_requests(estimator.declare_statistics())
+    registry.collect(model, [])
+    WeightAssignmentAdapter().apply(model, estimator.estimate(None, registry, None))
+    packed = model.embed.weight
+    assert isinstance(packed, QTensor)
+    # a home on another device (meta: no GPU needed): the move goes through
+    # QTensor.to and its .data setter, as nn.Module.to does
+    _restore(model, {"embed.weight": torch.device("meta")})
+    assert model.embed.weight is packed and isinstance(packed, QTensor)
+
+
+def test_one_mixed_entry_on_a_linear_and_an_embedding_is_not_one_weight():
+    from neuropress.gsq_refiner import _tied_paths
+    from neuropress.plan import QuantizationPlan, QuantizedWeight
+    from neuropress.qscheme.group import PanelSpec, QSchemeGroup, TensorSlice
+
+    def panel(start, scale):
+        region = TensorSlice(dim=1, start=start, end=start + 32)
+        return PanelSpec(region=region, qscheme=_scalar(16, 32, [scale], 4))
+
+    scheme = QSchemeGroup(panels=[panel(0, 0.1), panel(32, 0.2)])
+    codes = torch.randint(0, 16, (16, 64), dtype=torch.uint8)
+    entry = QuantizedWeight(codes, scheme, torch.float32)
+    block = nn.Module()
+    block.head = nn.Linear(64, 16, bias=False)
+    block.embed = nn.Embedding(16, 64)
+    block.head2 = nn.Linear(64, 16, bias=False)
+    plan = QuantizationPlan(
+        weight_assignments={"head": entry, "embed": entry, "head2": entry}
+    )
+    # the linears are split alike; the embedding is converted to one tensor
+    assert _tied_paths(block, plan) == {
+        "head": "head",
+        "embed": "embed",
+        "head2": "head",
+    }
+
+
+def test_a_keyword_only_fingerprint_is_called_without_the_name():
+    from neuropress.block_pipeline import _refiner_fingerprint
+
+    class Keyword:
+        def fingerprint(self, *, short=False):
+            return "keyword"
+
+    class Positional:
+        def fingerprint(self, name):
+            return f"block {name}"
+
+    class Optional:
+        def fingerprint(self, verbose=False):
+            return "long" if verbose else "short"
+
+    class Named:
+        def fingerprint(self, *, name):
+            return f"named {name}"
+
+    class Starred:
+        def fingerprint(self, *name):
+            return f"starred {name}"
+
+    assert _refiner_fingerprint(Named(), "b") == "named b"
+    assert _refiner_fingerprint(Starred(), "b") == "starred ()"
+
+    assert _refiner_fingerprint(Keyword(), "b") == "keyword"
+    assert _refiner_fingerprint(Positional(), "b") == "block b"
+    assert _refiner_fingerprint(Optional(), "b") == "short"
+
+
+def test_a_block_no_groups_pattern_matches_checkpoints_when_it_runs_no_stages(
+    tmp_path,
+):
+    runner = BlockQuantizationPipeline(
+        _recipe(),
+        input_source="sequential",
+        stages={"embed": (), "layers.*": STAGES},
+        refiner=GSQRefiner({"layers.*": GROUPS}),
+        checkpoint_dir=tmp_path,
+        run_id="r",
+    )
+    (result,) = runner.run([("embed", _Block())], _batches(2))
+    assert set(result.kept_float) == {"attn.v", "attn.o", "up", "down"}
+
+
+def test_a_kept_fit_releases_what_its_old_entry_packed_to():
+    refiner = GSQRefiner(GROUPS, GSQConfig(epochs=1, batch_size=2), keep_better=False)
+    fit = refiner._fit
+    leftovers = []
+
+    def spy(block, plan, *args):
+        fit(block, plan, *args)
+        memo = args[-1]
+        current = list(plan.weight_assignments.values())
+        leftovers.extend(
+            e for e, _ in memo.values() if not any(e is c for c in current)
+        )
+
+    refiner._fit = spy
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert all(r["kept"] for r in refiner.history) and leftovers == []
+
+
+def test_a_refiner_without_stages_stays_inside_the_estimator_selection():
+    class Eager:
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            plan.weight_assignments["not.selected"] = next(
+                iter(plan.weight_assignments.values())
+            )
+
+        def __repr__(self):
+            return "Eager()"
+
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", refiner=Eager()
+    )
+    with pytest.raises(ValueError, match="Refiner assignments escape"):
+        list(runner.run([("b", _Block())], _batches(2)))
+
+
+def test_a_refiner_without_stages_keeps_the_estimator_activations(monkeypatch):
+    estimator_type = type(_recipe().build().param_estimator)
+    estimate = estimator_type.estimate
+
+    def with_activations(self, *args, **kwargs):
+        plan = estimate(self, *args, **kwargs)
+        plan.activation_assignments["act"] = torch.zeros(1)
+        return plan
+
+    monkeypatch.setattr(estimator_type, "estimate", with_activations)
+    refiner = GSQRefiner(GROUPS, GSQConfig(epochs=1, batch_size=2))
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert len(refiner.history) == len(GROUPS)
+
+
+def test_a_refiner_adding_an_activation_is_refused():
+    from neuropress.pipeline import _check_stage
+    from neuropress.plan import QuantizationPlan
+
+    plan = QuantizationPlan(activation_assignments={"act": torch.zeros(1)})
+    _check_stage(plan, set(), "Refiner", {"act"})
+    plan.activation_assignments["new"] = torch.zeros(1)
+    with pytest.raises(ValueError, match="Refiner assignments escape"):
+        _check_stage(plan, set(), "Refiner", {"act"})
+
+
+def test_a_stale_module_map_is_refused_rather_than_recorded():
+    from neuropress.transforms.split_mixed_linear import module_places, replace_module
+
+    block = _Block()
+    places = module_places(block)
+    block.up = nn.Linear(64, 128, bias=False)  # changed after the walk
+    with pytest.raises(ValueError, match="not in the module map"):
+        replace_module(block, "up", nn.Identity(), places)
+
+
+def test_a_non_string_objective_is_refused_by_form():
+    with pytest.raises(ValueError, match="objective is a module path"):
+        GSQGroup(("up",), objective=None)
+
+
+def test_a_stage_with_nothing_to_fit_packs_nothing(monkeypatch):
+    import neuropress.gsq_refiner as gsq_refiner
+
+    calls = []
+    install = gsq_refiner.installed
+
+    def counting(weight, name, module):
+        calls.append((weight, name))
+        return install(weight, name, module)
+
+    monkeypatch.setattr(gsq_refiner, "installed", counting)
+    # the first stage plans no group target; the second fits one
+    refiner = GSQRefiner((GSQGroup(("up", "down")),), GSQConfig(epochs=1, batch_size=2))
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert sorted(a[1] for a in calls) == ["down", "up"]
+
+
+def test_a_refiner_that_declined_the_teacher_is_told_so():
+    class Greedy:
+        def needs_teacher(self, name):
+            return False
+
+        def refine(self, block, plan, batches, teacher, *, device, name=""):
+            teacher()
+
+        def __repr__(self):
+            return "Greedy()"
+
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=(STAGES[0],), refiner=Greedy()
+    )
+    with pytest.raises(ValueError, match="needs_teacher returned False"):
+        list(runner.run([("b", _Block())], _batches(2)))
+
+
+def test_untied_paths_sharing_an_entry_are_fitted_as_one():
+    refiner = GSQRefiner(
+        (GSQGroup(("attn.v",), objective="mix"),),
+        GSQConfig(epochs=1, batch_size=2),
+        keep_better=False,
+    )
+
+    def share(plan):
+        # the adapter installs one tensor for both: they ship the same codes
+        plan.weight_assignments["attn.o"] = plan.weight_assignments["attn.v"]
+
+    (plan,) = _refined_with(refiner, share)
+    assert refiner.history[0]["kept"] is True
+    assert plan.weight_assignments["attn.o"] is plan.weight_assignments["attn.v"]
+
+
 def test_plan_keys_that_are_not_modules_are_skipped():
     refiner = GSQRefiner(
         (GSQGroup(("up", "down")),),
@@ -1199,7 +1591,9 @@ def test_plan_keys_that_are_not_modules_are_skipped():
     def extra(plan):
         plan.weight_assignments["absent"] = plan.weight_assignments["down"]
 
-    _refined_with(refiner, extra)
+    _refined_with(
+        refiner, extra, after=lambda plan: plan.weight_assignments.pop("absent")
+    )
     assert refiner.history[0]["kept"] is True
 
 
@@ -1222,6 +1616,68 @@ def test_an_entry_the_adapter_installs_nothing_for_keeps_the_module_weight():
 def test_stages_given_as_a_generator_are_kept():
     runner = BlockQuantizationPipeline(_recipe(), stages=(s for s in STAGES))
     assert runner.stages == STAGES
+
+
+def test_gsq_groups_given_as_generators_are_kept():
+    groups = (GSQGroup(("up", "down")),)
+    refiner = GSQRefiner(g for g in groups)
+    assert refiner._groups("layers.0") == groups
+    assert "generator" not in repr(refiner)
+    per_block = GSQRefiner({"layers.*": (g for g in groups)})
+    assert per_block._groups("layers.0") == groups
+    assert "generator" not in repr(per_block)
+    assert GSQGroup(p for p in ("up", "down")).targets == ("up", "down")
+
+
+def test_a_module_under_two_names_keeps_its_parameter_through_the_fit():
+    refiner = GSQRefiner((GSQGroup(("up", "down")),), GSQConfig(epochs=1, batch_size=2))
+    refine = refiner.refine
+    kept = []
+
+    def spy(block, plan, *args, **kwargs):
+        if "down" in plan.weight_assignments:
+            plan.weight_assignments["other"] = plan.weight_assignments["down"]
+        before = block.down.weight
+        refine(block, plan, *args, **kwargs)
+        kept.append(block.down.weight is before)
+        plan.weight_assignments.pop("other", None)  # outside the stage
+
+    refiner.refine = spy
+    block = _Block()
+    block.other = block.down  # one module, two names
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=refiner
+    )
+    list(runner.run([("b", block)], _batches(2)))
+    assert refiner.history and kept and all(kept)
+
+
+class _Lowered(nn.Module):
+    """An adapted module without a ``weight``, as a lowering may install."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x):
+        return self.inner(x)
+
+
+def test_a_target_adapted_by_an_earlier_stage_needs_no_weight():
+    refiner = GSQRefiner(GROUPS, GSQConfig(epochs=1, batch_size=2))
+    refine = refiner.refine
+
+    def spy(block, plan, *args, **kwargs):
+        if "up" in plan.weight_assignments:  # second stage: lower the first
+            block.attn["v"] = _Lowered(block.attn["v"])
+        refine(block, plan, *args, **kwargs)
+
+    refiner.refine = spy
+    runner = BlockQuantizationPipeline(
+        _recipe(), input_source="sequential", stages=STAGES, refiner=refiner
+    )
+    list(runner.run([("b", _Block())], _batches(2)))
+    assert len(refiner.history) == 2
 
 
 def test_a_module_under_two_names_is_found_under_either():

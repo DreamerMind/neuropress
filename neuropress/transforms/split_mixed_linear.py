@@ -175,10 +175,54 @@ def precision_column_layout(
     return precisions, permutation, sizes
 
 
+Places = dict[int, list[tuple[nn.Module, str, str]]]
+
+
+def module_places(model: nn.Module) -> Places:
+    """Each module's registrations, by id: (parent, attribute, name), in one walk."""
+    places: Places = {}
+    for parent_name, parent in model.named_modules():
+        for leaf, child in parent._modules.items():
+            if child is not None:
+                name = f"{parent_name}.{leaf}" if parent_name else leaf
+                places.setdefault(id(child), []).append((parent, leaf, name))
+    return places
+
+
+def replace_module(
+    model: nn.Module, path: str, module: nn.Module, places: Places | None = None
+) -> list[str]:
+    """Put *module* in place of the one at *path*, under each of its names.
+
+    The weight of a module registered under two names changes in place for
+    both, so a replaced module is replaced under both too. *places*, from
+    :func:`module_places`, saves a walk of the model per replacement; it is
+    updated to list *module* where the old module was.
+
+    Returns:
+        The other names it was replaced under, for the manifest to replay
+        (a name below a shared parent is covered by replacing it in that
+        parent, so it is not listed).
+    """
+    if places is None:
+        places = module_places(model)
+    old = model.get_submodule(path)
+    registered = places.pop(id(old), [])
+    if not registered:
+        # the module map is stale: replacing nothing would record a split
+        # the model does not have
+        raise ValueError(f"module {path!r} is not in the module map")
+    for parent, leaf, _ in registered:
+        setattr(parent, leaf, module)
+    places[id(module)] = registered
+    return [name for _, _, name in registered if name != path]
+
+
 def record_mixed_split(
     model: nn.Module,
     modules: dict[str, MixedPrecisionLinear],
     shared_with: dict[str, str] | None = None,
+    also_at: dict[str, list[str]] | None = None,
 ) -> None:
     """Record split modules in the model manifest so a load can replay them.
 
@@ -186,6 +230,7 @@ def record_mixed_split(
         model: Model whose manifest receives the transform.
         modules: Installed split modules by module path.
         shared_with: Paths reusing another path's branches, mapped to it.
+        also_at: Other names each module was replaced under.
     """
     from neuropress.t2n.model_io import (
         MixedPrecisionModuleSpec,
@@ -205,6 +250,7 @@ def record_mixed_split(
                     out_features=mod.out_features,
                     has_bias=mod.bias is not None,
                     shares_branches_with=(shared_with or {}).get(path),
+                    also_at=list((also_at or {}).get(path, ())),
                 )
                 for path, mod in modules.items()
             },
@@ -322,23 +368,26 @@ def apply_split_to_model(
     Returns:
         The same *model* object, with targeted layers replaced.
     """
+    places = module_places(model)
+    also_at: dict[str, list[str]] = {}
     for path, assignments in assignments_map.items():
-        parts = path.split(".")
-        parent = model
-        for part in parts[:-1]:
-            parent = getattr(parent, part)
-        child = getattr(parent, parts[-1])
+        child = model.get_submodule(path)
+        if any(child is model.get_submodule(done) for done in also_at):
+            continue  # listed under another name too, and replaced there
         if not isinstance(child, nn.Linear):
             raise TypeError(f"Module at '{path}' is {type(child)}, expected nn.Linear")
         mixed = split_mixed_precision_linear(
             child, assignments, group_size, sort_descending=sort_descending
         )
-        setattr(parent, parts[-1], mixed)
+        # a module under several names is replaced under each
+        also_at[path] = replace_module(model, path, mixed, places)
 
     # Record the split transform in the model manifest if one is present.
     if getattr(model, "__neuropress_manifest__", None) is not None:
         record_mixed_split(
-            model, {path: model.get_submodule(path) for path in assignments_map}
+            model,
+            {path: model.get_submodule(path) for path in also_at},
+            also_at=also_at,
         )
 
     return model

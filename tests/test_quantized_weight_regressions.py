@@ -693,6 +693,244 @@ def test_unpackable_mixed_branch_stays_float():
     assert torch.isfinite(model[0](torch.ones(1, 38))).all()
 
 
+def test_mixed_linear_under_two_names_is_installed_under_both():
+    scheme = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 2.0),
+        torch.ones(5, 1, 1, 1),
+        2,
+        [5, 1, 1, 6],
+        [5, 1, 1, 1],
+    )
+    four_bits = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 8.0),
+        torch.ones(5, 1, 1, 1),
+        4,
+        [5, 1, 1, 32],
+        [5, 1, 1, 1],
+    )
+    group = QSchemeGroup(
+        panels=[
+            PanelSpec(region=TensorSlice(dim=1, start=0, end=6), qscheme=scheme),
+            PanelSpec(region=TensorSlice(dim=1, start=6, end=38), qscheme=four_bits),
+        ]
+    )
+    model = nn.Module()
+    model.first = nn.Linear(38, 5, bias=False)
+    model.second = model.first  # one module, two names
+    codes = torch.full((5, 38), 3, dtype=torch.uint8)
+    assignment = QuantizedWeight(codes, group, torch.float32)
+    plan = QuantizationPlan(
+        weight_assignments={"first": assignment, "second": assignment}
+    )
+    WeightAssignmentAdapter().apply(model, plan)
+    assert isinstance(model.first, MixedPrecisionLinear)
+    assert isinstance(model.second, MixedPrecisionLinear)
+    x = torch.ones(1, 38)
+    torch.testing.assert_close(model.first(x), model.second(x))
+
+
+def test_a_module_graph_with_a_cycle_is_adapted():
+    model = nn.Module()
+    model.proj = nn.Linear(32, 4, bias=False)
+    model.proj.back = model  # a registered reference back to the root
+    scheme = ZpScaleScheme(
+        torch.full((4, 1, 1, 1), 8.0),
+        torch.ones(4, 1, 1, 1),
+        4,
+        [4, 1, 1, 32],
+        [4, 1, 1, 1],
+    )
+    codes = torch.full((4, 32), 9, dtype=torch.uint8)
+    plan = QuantizationPlan(
+        weight_assignments={"proj": QuantizedWeight(codes, scheme, torch.float32)}
+    )
+    WeightAssignmentAdapter().apply(model, plan)
+    torch.testing.assert_close(model.proj.weight, torch.ones(4, 32))
+
+
+def test_a_mixed_linear_listed_under_one_name_is_replaced_under_both(tmp_path):
+    scheme = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 2.0),
+        torch.ones(5, 1, 1, 1),
+        2,
+        [5, 1, 1, 6],
+        [5, 1, 1, 1],
+    )
+    four_bits = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 8.0),
+        torch.ones(5, 1, 1, 1),
+        4,
+        [5, 1, 1, 32],
+        [5, 1, 1, 1],
+    )
+    group = QSchemeGroup(
+        panels=[
+            PanelSpec(region=TensorSlice(dim=1, start=0, end=6), qscheme=scheme),
+            PanelSpec(region=TensorSlice(dim=1, start=6, end=38), qscheme=four_bits),
+        ]
+    )
+
+    def build():
+        model = nn.Module()
+        model.a = nn.Module()
+        model.b = nn.Module()
+        model.a.proj = model.b.proj = nn.Linear(38, 5, bias=False)
+        return model
+
+    model = build()
+    codes = torch.full((5, 38), 3, dtype=torch.uint8)
+    plan = QuantizationPlan(
+        weight_assignments={"a.proj": QuantizedWeight(codes, group, torch.float32)}
+    )
+    WeightAssignmentAdapter().apply(model, plan)
+    assert isinstance(model.a.proj, MixedPrecisionLinear)
+    assert model.b.proj is model.a.proj
+    # the manifest lists one name; the load replaces under both, as apply did
+    attach_manifest(model)
+    path = tmp_path / "two-names.safetensors"
+    save_quantized_model(model, path)
+    restored = build()
+    load_quantized_model(restored, path, kernel_lowering=None)
+    assert isinstance(restored.b.proj, MixedPrecisionLinear)
+    assert restored.b.proj is restored.a.proj
+    x = torch.randn(2, 38)
+    torch.testing.assert_close(restored.b.proj(x), model.b.proj(x), rtol=0, atol=0)
+
+
+def _two_name_mixed_model_and_entry():
+    scheme = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 2.0),
+        torch.ones(5, 1, 1, 1),
+        2,
+        [5, 1, 1, 6],
+        [5, 1, 1, 1],
+    )
+    four_bits = ZpScaleScheme(
+        torch.full((5, 1, 1, 1), 8.0),
+        torch.ones(5, 1, 1, 1),
+        4,
+        [5, 1, 1, 32],
+        [5, 1, 1, 1],
+    )
+    group = QSchemeGroup(
+        panels=[
+            PanelSpec(region=TensorSlice(dim=1, start=0, end=6), qscheme=scheme),
+            PanelSpec(region=TensorSlice(dim=1, start=6, end=38), qscheme=four_bits),
+        ]
+    )
+
+    def build():
+        model = nn.Module()
+        model.a = nn.Module()
+        model.b = nn.Module()
+        model.a.proj = model.b.proj = nn.Linear(38, 5, bias=False)
+        return model
+
+    codes = torch.full((5, 38), 3, dtype=torch.uint8)
+    return build, QuantizedWeight(codes, group, torch.float32)
+
+
+def test_a_module_listed_under_both_names_is_converted_once(tmp_path):
+    build, entry = _two_name_mixed_model_and_entry()
+    model = build()
+    plan = QuantizationPlan(weight_assignments={"a.proj": entry, "b.proj": entry})
+    WeightAssignmentAdapter().apply(model, plan)
+    (split,) = [
+        t
+        for t in model.__neuropress_manifest__.transforms
+        if t.type == "mixed_precision_split"
+    ]
+    assert list(split.modules) == ["a.proj"]
+    assert split.modules["a.proj"].also_at == ["b.proj"]
+    assert split.modules["a.proj"].shares_branches_with is None
+    attach_manifest(model)
+    path = tmp_path / "both.safetensors"
+    save_quantized_model(model, path)
+    restored = build()
+    load_quantized_model(restored, path, kernel_lowering=None)
+    assert restored.b.proj is restored.a.proj
+    x = torch.randn(2, 38)
+    torch.testing.assert_close(restored.b.proj(x), model.b.proj(x), rtol=0, atol=0)
+
+
+def test_a_float_fallback_is_reported_under_both_names():
+    model = nn.Module()
+    model.a = model.b = nn.Linear(32, 4, bias=False)
+    scheme = ZpScaleScheme(
+        torch.full((4, 1, 1, 1), 8.0),
+        torch.ones(4, 1, 1, 1),
+        4,
+        [4, 1, 1, 32],
+        [4, 1, 1, 1],
+    )
+
+    def refuse(weight, name):
+        raise ValueError("cannot store this")
+
+    codes = torch.full((4, 32), 9, dtype=torch.uint8)
+    entry = QuantizedWeight(codes, scheme, torch.float32, refuse)
+    plan = QuantizationPlan(weight_assignments={"a": entry, "b": entry})
+    WeightAssignmentAdapter().apply(model, plan)
+    assert set(plan.kept_float) == {"a", "b"}
+
+
+def test_mixed_replacements_walk_the_model_once(monkeypatch):
+    import neuropress.transforms.split_mixed_linear as split
+
+    build, entry = _two_name_mixed_model_and_entry()
+    model = build()
+    model.c = nn.Linear(38, 5, bias=False)
+    walks = []
+    places = split.module_places
+
+    def counting(m):
+        walks.append(m)
+        return places(m)
+
+    monkeypatch.setattr(split, "module_places", counting)
+    other = QuantizedWeight(entry.codes.clone(), entry.scheme, torch.float32)
+    plan = QuantizationPlan(weight_assignments={"a.proj": entry, "c": other})
+    WeightAssignmentAdapter().apply(model, plan)
+    assert isinstance(model.c, MixedPrecisionLinear)
+    assert model.b.proj is model.a.proj and isinstance(
+        model.a.proj, MixedPrecisionLinear
+    )
+    assert len(walks) == 1
+
+
+def test_the_progress_log_ends_when_the_last_name_is_skipped(caplog):
+    build, entry = _two_name_mixed_model_and_entry()
+    model = build()
+    plan = QuantizationPlan(weight_assignments={"a.proj": entry, "b.proj": entry})
+    with caplog.at_level("INFO", logger="neuropress.adapter"):
+        WeightAssignmentAdapter().apply(model, plan)
+    assert "2/2" in caplog.text
+
+
+def test_a_manifest_without_other_names_replays_at_its_path_only(tmp_path):
+    # as saved before other names were recorded: a.proj split, b.proj float
+    build, entry = _two_name_mixed_model_and_entry()
+    model = build()
+    float_proj = model.b.proj
+    WeightAssignmentAdapter().apply(
+        model, QuantizationPlan(weight_assignments={"a.proj": entry})
+    )
+    model.b.proj = float_proj
+    for transform in model.__neuropress_manifest__.transforms:
+        if transform.type == "mixed_precision_split":
+            for spec in transform.modules.values():
+                spec.also_at = []
+    attach_manifest(model)
+    path = tmp_path / "old.safetensors"
+    save_quantized_model(model, path)
+    restored = build()
+    load_quantized_model(restored, path, kernel_lowering=None)
+    assert isinstance(restored.a.proj, MixedPrecisionLinear)
+    assert not isinstance(restored.b.proj, MixedPrecisionLinear)
+    x = torch.randn(2, 38)
+    torch.testing.assert_close(restored.b.proj(x), float_proj(x), rtol=0, atol=0)
+
+
 def test_packing_refuses_shapes_it_cannot_restore():
     # 48 values pack evenly, but a last dimension of 6 is not divisible by 4,
     # so the blob would be flat and decode flat.

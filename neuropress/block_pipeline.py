@@ -6,6 +6,7 @@ import copy
 import fnmatch
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import logging
 import weakref
@@ -114,11 +115,14 @@ class BlockRefiner(Protocol):
     plan, the student-stream input batches on the host, a callable returning
     the frozen float block on the forward device, and the forward device. It
     edits the plan in place. :class:`~neuropress.gsq_refiner.GSQRefiner` is one.
-    Its ``fingerprint()``, if it defines one, or else its ``repr`` enters
-    checkpoint fingerprints, so it must describe every setting that changes
-    the result; the default object repr is refused. A resumed block does not
+    Its ``fingerprint(name)`` (or ``fingerprint()``), if it defines one, or
+    else its ``repr`` enters the checkpoint fingerprint of block *name*, so it
+    must describe every setting that changes that block's result; the default
+    object repr is refused. A resumed block does not
     call the refiner, so state it keeps (``GSQRefiner.history``) covers only
-    the blocks fitted in this process.
+    the blocks fitted in this process. An optional ``needs_teacher(name)``
+    returning ``False`` says the refiner fits nothing in block *name*, so the
+    float copy of that block is not taken for it.
     """
 
     def refine(
@@ -213,16 +217,34 @@ def _estimator_aliases(estimator: Any) -> dict[str, str]:
     return {alias: target for target, names in aliases.items() for alias in names}
 
 
-def _refiner_fingerprint(refiner: Any) -> str:
-    """What identifies a refiner's settings across processes.
+def _refiner_fingerprint(refiner: Any, name: str) -> str:
+    """What identifies a refiner's settings for block *name* across processes.
 
-    A ``fingerprint()`` method if it has one, else its ``repr``; the default
-    object repr holds a memory address, which would make every checkpoint
-    miss, so it is refused.
+    A ``fingerprint(name)`` (the name goes to a required positional
+    parameter) or ``fingerprint()`` method if it has one, else
+    its ``repr``; the default object repr holds a memory address, which would
+    make every checkpoint miss, so it is refused.
     """
     fingerprint = getattr(refiner, "fingerprint", None)
     if callable(fingerprint):
-        return str(fingerprint())
+        try:
+            parameters = list(inspect.signature(fingerprint).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        # a parameter called name gets it by keyword (keyword-only included);
+        # otherwise only a required positional parameter receives it: an
+        # optional one (verbose=False) or *args was not written to take it
+        if any(
+            p.name == "name" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+            for p in parameters
+        ):
+            return str(fingerprint(name=name))
+        takes_name = any(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            and p.default is p.empty
+            for p in parameters
+        )
+        return str(fingerprint(name) if takes_name else fingerprint())
     if type(refiner).__repr__ is object.__repr__:
         raise ValueError(
             f"{type(refiner).__name__} has no stable repr for checkpoint "
@@ -353,7 +375,7 @@ class BlockQuantizationPipeline:
                     else {}
                 ),
                 **(
-                    {"refiner": _refiner_fingerprint(self.refiner)}
+                    {"refiner": _refiner_fingerprint(self.refiner, name)}
                     if self.refiner is not None
                     else {}
                 ),
@@ -534,7 +556,11 @@ class BlockQuantizationPipeline:
         def place_teacher_view() -> nn.Module:
             # The refiner fits the inference view (``observed``), so its
             # reference forward runs through the same view of the float block.
-            assert teacher is not None
+            if teacher is None:
+                raise ValueError(
+                    f"the refiner asked for the float block of {name!r}, but its "
+                    "needs_teacher returned False for it"
+                )
             return self._inference_view(teacher).to(self.forward_device).eval()
 
         try:
@@ -562,7 +588,11 @@ class BlockQuantizationPipeline:
             # A refiner compares with the float block at every stage; a block
             # that runs no stages gives it nothing to refine.
             refining = self.refiner is not None and bool(stages)
-            if refining or self._later_stages_pair(model, stages):
+            needs_teacher = getattr(self.refiner, "needs_teacher", None)
+            refiner_teacher = refining and (
+                not callable(needs_teacher) or bool(needs_teacher(name))
+            )
+            if refiner_teacher or self._later_stages_pair(model, stages):
                 model.cpu()
                 teacher = copy.deepcopy(model)
             if explicit is not None:

@@ -31,7 +31,7 @@ import logging
 import math
 import zlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import torch
@@ -39,7 +39,7 @@ from torch import nn
 from torch.func import functional_call
 from torch_to_nnef.tensor.quant import QTensor
 
-from .adapter import installed_weight
+from .adapter import check_one_entry_per_module, installed, installed_weight
 from .block_pipeline import for_block
 from .calibration.batches import call_batch, move_batch
 from .methods.gsq import (
@@ -51,6 +51,7 @@ from .methods.gsq import (
 )
 from .plan import QuantizationPlan, QuantizedWeight
 from .qscheme import ZpScaleScheme
+from .qscheme.group import QSchemeGroup
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +69,50 @@ class GSQGroup:
 
     targets: tuple[str, ...]
     objective: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.targets, str):
+            raise ValueError(
+                "GSQGroup targets is a tuple of module paths "
+                f"(GSQGroup(({self.targets!r},))), not a path"
+            )
+        try:
+            # materialized, so that checking a one-shot iterable does not use it up
+            targets = tuple(self.targets)
+        except TypeError:
+            raise ValueError(
+                "GSQGroup targets is a tuple of module paths "
+                f'(GSQGroup(("a", "b"))), not {self.targets!r}'
+            ) from None
+        if not targets:
+            raise ValueError("GSQGroup needs at least one target")
+        if not isinstance(self.objective, str):
+            raise ValueError(
+                'GSQGroup objective is a module path (str; "" is the block), '
+                f"not {self.objective!r}"
+            )
+        if not all(isinstance(t, str) for t in targets):
+            raise ValueError(
+                f"GSQGroup targets are module paths (str), not {targets!r}"
+            )
+        object.__setattr__(self, "targets", targets)
+
+
+def _checked_groups(groups: Any) -> tuple[GSQGroup, ...]:
+    """*groups* as a tuple of :class:`GSQGroup`, refusing anything else."""
+    if isinstance(groups, GSQGroup):
+        raise ValueError(
+            "GSQ groups is a tuple of GSQGroup ((GSQGroup(...),)), not a single group"
+        )
+    try:
+        groups = tuple(groups)
+    except TypeError:
+        raise ValueError(
+            f"GSQ groups is a tuple of GSQGroup ((GSQGroup(...),)), not {groups!r}"
+        ) from None
+    if not all(isinstance(g, GSQGroup) for g in groups):
+        raise ValueError(f"GSQ groups must all be GSQGroup, got {groups!r}")
+    return groups
 
 
 class _Stop(Exception):
@@ -92,11 +137,32 @@ def _call(model: nn.Module, params: Mapping[str, torch.Tensor], batch: Any) -> A
     # listed module its own tensor and leaves an unlisted tied sibling alone.
     if not params:
         return call_batch(model, batch)
+    params = _one_name_per_tensor(model, params)
     if isinstance(batch, dict):
         return functional_call(model, params, (), batch, tie_weights=False)
     if isinstance(batch, list | tuple):
         return functional_call(model, params, tuple(batch), tie_weights=False)
     return functional_call(model, params, (batch,), tie_weights=False)
+
+
+def _one_name_per_tensor(
+    model: nn.Module, params: Mapping[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """*params* with one name per module attribute.
+
+    A module registered under two names would otherwise be swapped twice by
+    ``functional_call``, whose restore then leaves the swapped-in tensor in
+    the module. Both names carry one value (one module takes one plan entry).
+    """
+    kept: dict[str, torch.Tensor] = {}
+    seen: set[tuple[int, str]] = set()
+    for key, value in params.items():
+        path, _, attr = key.rpartition(".")
+        owner = (id(model.get_submodule(path)), attr)
+        if owner not in seen:
+            seen.add(owner)
+            kept[key] = value
+    return kept
 
 
 def _objective_output(
@@ -138,39 +204,100 @@ def _scalar_parts(
     return levels, scale, -zp, scheme.maxq - zp, zp
 
 
-def _dense(assignment: Any, name: str, module: nn.Module) -> torch.Tensor:
+# (entry id, install kind) -> (the entry, kept alive so its id is not reused;
+# what it installs)
+Packed = dict[tuple[int, str], tuple[Any, tuple[torch.Tensor | None, bool]]]
+
+
+def _packed(
+    memo: Packed, entry: QuantizedWeight, name: str, module: nn.Module
+) -> tuple[torch.Tensor | None, bool]:
+    """:func:`installed` for a plan entry, packed once per stage.
+
+    Keyed by the entry and install kind, as paths sharing both share what is
+    installed. Held on the host: a scheme on the accelerator would otherwise
+    keep an extra dense copy of the stage there for every fit.
+    """
+    key = (id(entry), _install_kind(entry, module))
+    held = memo.get(key)
+    if held is None or held[0] is not entry:
+        dense, packed = installed(entry, name, module)
+        held = memo[key] = (entry, (None if dense is None else dense.cpu(), packed))
+    return held[1]
+
+
+def _install_kind(entry: Any, module: nn.Module) -> str:
+    """How the adapter installs *entry* on *module*: split, or one tensor.
+
+    One entry installs alike only on modules of one kind: a mixed entry splits
+    a linear into branches but converts any other module to one tensor.
+    """
+    if (
+        isinstance(entry, QuantizedWeight)
+        and isinstance(entry.scheme, QSchemeGroup)
+        and isinstance(module, nn.Linear)
+    ):
+        return "split"
+    return "tensor"
+
+
+def _dense(
+    assignment: Any, name: str, module: nn.Module, memo: Packed | None = None
+) -> torch.Tensor:
     """The weight a plan entry gives the adapted *module*, as a plain tensor.
 
     Scalar plans go through the adapter's own packing and decode as the export
     ships them, at full precision where the packer refuses them (see
-    :func:`installed_weight`); VQ and packed trellis plans are torch_to_nnef
+    :func:`installed`); VQ and packed trellis plans are torch_to_nnef
     QTensors and decompress; a plain tensor is the replacement weight itself.
     """
     if isinstance(assignment, QuantizedWeight):
-        return installed_weight(assignment, name, module)[0]
+        dense, _ = _packed({} if memo is None else memo, assignment, name, module)
+        return module.weight.detach() if dense is None else dense
     if isinstance(assignment, QTensor):
         return assignment.decompress()
     return assignment
 
 
-def _tied_paths(block: nn.Module, plan: QuantizationPlan) -> dict[str, str]:
+def _tied_paths(
+    block: nn.Module, plan: QuantizationPlan, memo: Packed | None = None
+) -> dict[str, str]:
     """Each planned path, mapped to the first that the adapter installs alike.
 
-    The adapter shares one installed tensor between paths with one weight and
-    one plan entry (estimators give a tied alias its target's entry); a tied
-    path with an entry of its own gets its own tensor, so it is not tied here.
-    Paths that are not modules with a weight are left out, as the adapter
-    skips them.
+    The adapter shares what it installs between paths with one plan entry and
+    one install kind (see :func:`_install_kind`), whether or not their weights
+    were tied (estimators give a tied alias its
+    target's entry); a tied path with an entry of its own gets its own tensor,
+    so it is not tied here. Where an entry installs nothing, each module keeps
+    its own weight, so only paths sharing that weight are tied. Paths that are
+    not modules with a weight are left out, as the adapter skips them.
     """
-    first: dict[tuple[int, int], str] = {}
+    memo = {} if memo is None else memo
+    modules = {}
+    for path in plan.weight_assignments:
+        module = _submodule(block, path)
+        if isinstance(getattr(module, "weight", None), torch.Tensor):
+            modules[path] = module
+    check_one_entry_per_module(modules, plan.weight_assignments)
+    first: dict[Any, str] = {}
     tied = {}
-    for path, assignment in plan.weight_assignments.items():
-        try:
-            weight = block.get_submodule(path).weight
-        except AttributeError:
-            continue
-        tied[path] = first.setdefault((id(weight), id(assignment)), path)
+    for path, module in modules.items():
+        entry = plan.weight_assignments[path]
+        installs = (
+            not isinstance(entry, QuantizedWeight)
+            or _packed(memo, entry, path, module)[0] is not None
+        )
+        kind = _install_kind(entry, module)
+        key = (id(entry), kind) if installs else (id(module.weight), id(entry))
+        tied[path] = first.setdefault(key, path)
     return tied
+
+
+def _submodule(block: nn.Module, path: str) -> nn.Module | None:
+    try:
+        return block.get_submodule(path)
+    except AttributeError:
+        return None
 
 
 def _placement(block: nn.Module) -> dict[str, torch.device]:
@@ -260,32 +387,62 @@ class GSQRefiner:
     )
 
     def __post_init__(self) -> None:
-        choices = (
-            self.groups.values() if isinstance(self.groups, Mapping) else [self.groups]
-        )
+        # materialized first, so that checking a one-shot iterable does not use
+        # it up, and the repr that fingerprints checkpoints names the groups
+        if isinstance(self.groups, Mapping):
+            self.groups = {p: _checked_groups(g) for p, g in self.groups.items()}
+            choices = list(self.groups.values())
+        else:
+            self.groups = _checked_groups(self.groups)
+            choices = [self.groups]
         for groups in choices:
             seen: set[str] = set()
             for group in groups:
-                if isinstance(group.targets, str):
-                    raise ValueError(
-                        "GSQGroup targets is a tuple of module paths "
-                        f"(GSQGroup(({group.targets!r},))), not a path"
-                    )
-                if not group.targets or seen & set(group.targets):
-                    raise ValueError("GSQ groups need distinct, nonempty targets")
+                if seen & set(group.targets):
+                    raise ValueError("GSQ groups need distinct targets")
                 seen.update(group.targets)
+
+    def fingerprint(self, name: str) -> str:
+        """The settings that change block *name*'s result, for its checkpoint.
+
+        Only that block's groups enter it, so editing another block pattern's
+        groups leaves this block's checkpoint valid. A block no pattern
+        matches is keyed as such rather than refused here: one that runs no
+        stages never reaches the refiner, and one that does is refused there.
+        """
+        settings = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.repr and f.name != "groups"
+        }
+        try:
+            groups: Any = self._groups(name)
+        except ValueError:
+            groups = "no pattern matches"
+        return repr({"type": type(self).__name__, "groups": groups, **settings})
+
+    def needs_teacher(self, name: str) -> bool:
+        """Whether block *name* has groups to fit, and so needs the float block."""
+        return bool(self._groups(name))
 
     def _groups(self, name: str) -> tuple[GSQGroup, ...]:
         """The groups of block *name*."""
         return tuple(for_block(self.groups, name, "GSQ groups"))
 
-    def _check_paths(self, block: nn.Module, groups: tuple[GSQGroup, ...]) -> None:
+    def _check_paths(
+        self,
+        block: nn.Module,
+        groups: tuple[GSQGroup, ...],
+        fitted: set[int] = frozenset(),
+    ) -> None:
         """Fail on a group path the block does not have, rather than skip it.
 
         Paths resolve one by one, so a module registered under two names is
-        found under either; a target must also have a weight to fit.
+        found under either; a target must also have a weight to fit, unless
+        its group (index in *fitted*) was handled by an earlier stage, whose
+        adapter may have replaced it with a module without one.
         """
-        for group in groups:
+        for index, group in enumerate(groups):
             for path in (*group.targets, group.objective):
                 try:
                     module = block.get_submodule(path)
@@ -293,8 +450,10 @@ class GSQRefiner:
                     raise ValueError(
                         f"GSQ group path {path!r} is not in the block"
                     ) from None
-                if path in group.targets and not isinstance(
-                    getattr(module, "weight", None), torch.Tensor
+                if (
+                    index not in fitted
+                    and path in group.targets
+                    and not isinstance(getattr(module, "weight", None), torch.Tensor)
                 ):
                     raise ValueError(f"GSQ target {path!r} has no weight to fit")
 
@@ -319,20 +478,26 @@ class GSQRefiner:
             name: Block name, for logs and ``history``.
         """
         block_groups = self._groups(name)
-        self._check_paths(block, block_groups)
+        done = self._handled.setdefault(name, set())
+        self._check_paths(block, block_groups, done)
         planned = set(plan.weight_assignments)
-        tied = _tied_paths(block, plan)
-        fitted_by: dict[str, tuple[str, ...]] = {}
         # Targets the estimator kept float stay float; the rest of the group
         # is still fitted around them.
         handled = planned | set(plan.kept_float)
+        if not any(set(g.targets) & handled for g in block_groups):
+            return  # nothing of this stage is in a group: no packing to judge
+        # each plan entry packed once for the stage: ties, fixed weights, starts
+        memo: Packed = {}
+        tied = _tied_paths(block, plan, memo)
+        fitted_by: dict[str, tuple[str, ...]] = {}
         groups = []
-        done = self._handled.setdefault(name, set())
         for index, group in enumerate(block_groups):
             # one target per tied weight: the first the group lists
             by_weight: dict[str, str] = {}
             for t in group.targets:
                 if t in planned:
+                    if t not in tied:
+                        raise ValueError(f"GSQ target {t!r} has no weight to fit")
                     by_weight.setdefault(tied[t], t)
             targets = tuple(by_weight.values())
             for t in targets:
@@ -371,7 +536,16 @@ class GSQRefiner:
         try:
             for index, group in groups:
                 self._fit(
-                    block, plan, batches, teacher, group, device, name, index, tied
+                    block,
+                    plan,
+                    batches,
+                    teacher,
+                    group,
+                    device,
+                    name,
+                    index,
+                    tied,
+                    memo,
                 )
         finally:
             for p, flag in frozen.items():
@@ -403,6 +577,7 @@ class GSQRefiner:
         exclude: set[str],
         device,
         tied: Mapping[str, str],
+        memo: Packed,
     ) -> dict[str, torch.Tensor]:
         """Planned weights outside *exclude*, as the adapter will install them.
 
@@ -417,7 +592,7 @@ class GSQRefiner:
                 continue
             if first not in installed:
                 module = block.get_submodule(first)
-                dense = _dense(plan.weight_assignments[first], first, module)
+                dense = _dense(plan.weight_assignments[first], first, module, memo)
                 installed[first] = dense.reshape(module.weight.shape).to(
                     device, module.weight.dtype
                 )
@@ -425,7 +600,7 @@ class GSQRefiner:
         return fixed
 
     def _fit(
-        self, block, plan, batches, teacher, group, device, name, index, tied
+        self, block, plan, batches, teacher, group, device, name, index, tied, memo
     ) -> None:
         # distinct noise per block and group (index in the block's groups, so
         # groups of different stages differ too), reproducible across processes
@@ -459,7 +634,7 @@ class GSQRefiner:
         dtypes = {
             path: block.get_submodule(path).weight.dtype for path in group.targets
         }
-        fixed = self._fixed_weights(block, plan, set(group.targets), device, tied)
+        fixed = self._fixed_weights(block, plan, set(group.targets), device, tied, memo)
 
         cache = self.cache_device or device
         # Inputs wait where the targets wait, so a step moves nothing when
@@ -510,7 +685,10 @@ class GSQRefiner:
         # adapter's own packing: the start is the GPTQ result as written (at
         # full precision where the packer refuses it, as the adapter then
         # installs it), not its float32 masters.
-        begin, _ = installed({p: plan.weight_assignments[p] for p in codes})
+        begin = {}
+        for p in codes:
+            dense = _dense(plan.weight_assignments[p], p, modules[p], memo)
+            begin[p] = dense.reshape(codes[p].init.shape).float().to(device)
         start = evaluate_codes(begin, loss, len(batches))
         label = f"{name} {'|'.join(group.targets)}"
         history = fit_gumbel_codes(
@@ -556,6 +734,10 @@ class GSQRefiner:
         )
         if kept:
             for path in codes:
+                replaced = plan.weight_assignments[path]
                 # every path sharing the entry, so the adapter keeps the tie
                 for alias in aliases[path]:
                     plan.weight_assignments[alias] = fitted[path]
+                # what the replaced entry packed to is not used again
+                for key in [k for k, (e, _) in memo.items() if e is replaced]:
+                    del memo[key]

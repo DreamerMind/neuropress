@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -68,18 +69,34 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
         if plan.is_empty():
             self._report_kept_float(plan)
             return model
-        from .transforms.split_mixed_linear import record_mixed_split
+        from .transforms.split_mixed_linear import module_places, record_mixed_split
         from .transforms.vq import QTensorTractVQ
 
-        module_map = dict(model.named_modules())
+        # each listed name resolved on its own, so a module registered under
+        # two names is found under either (a walk without de-duplication would
+        # recurse forever on a module graph with a cycle)
+        module_map = {}
+        for name in plan.weight_assignments:
+            try:
+                module_map[name] = model.get_submodule(name)
+            except AttributeError:
+                continue
+        check_one_entry_per_module(module_map, plan.weight_assignments)
         assignments = list(plan.weight_assignments.items())
         total = len(assignments)
         log_every = max(1, total // 10)
         converted_tensors: dict[int, torch.Tensor] = {}
         converted_branches: dict[int, tuple[str, Any]] = {}
+        # a module listed under two names (with one entry) is converted once
+        done_modules: dict[int, str] = {}
+        places = None
+        logged = 0
         for i, (name, q_weight) in enumerate(assignments):
             mod = module_map.get(name)
             if mod is None:
+                continue
+            first = done_modules.setdefault(id(mod), name)
+            if first != name:
                 continue
             key = id(q_weight)
             if isinstance(q_weight, QuantizedWeight):
@@ -95,11 +112,15 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
                         source,
                         (mixed.column_perm, mixed.sub_linears),
                     )
-                    self._replace_module(model, name, mixed)
+                    if places is None:
+                        # one walk for all replacements of this apply
+                        places = module_places(model)
+                    others = self._replace_module(model, name, mixed, places)
                     record_mixed_split(
                         model,
                         {name: mixed},
                         None if source == name else {name: source},
+                        {name: others} if others else None,
                     )
                     continue
                 if key in converted_tensors:
@@ -124,6 +145,16 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
                     total,
                     name,
                 )
+                logged = i + 1
+        if total and logged != total:
+            # the last assignments took a path that skips the progress line
+            LOGGER.info("WeightAssignmentAdapter: %d/%d weights handled", total, total)
+        # a name skipped as a module already converted shares its fallback
+        for name, first in [
+            (n, done_modules.get(id(module_map[n]))) for n in module_map
+        ]:
+            if first is not None and first != name and first in plan.kept_float:
+                plan.kept_float.setdefault(name, plan.kept_float[first])
         self._report_kept_float(plan)
         return model
 
@@ -194,11 +225,19 @@ class WeightAssignmentAdapter(ModuleQuantizationAdapter):
         return WEIGHT_TRANSFORM_REGISTRY[weight.destination].transform(weight, name)
 
     @staticmethod
-    def _replace_module(model: nn.Module, name: str, module: nn.Module) -> None:
+    def _replace_module(
+        model: nn.Module, name: str, module: nn.Module, places: Any = None
+    ) -> list[str]:
+        """Put *module* in place of the one at *name*, under each of its names.
+
+        The weight of a module registered under two names changes in place for
+        both, so a replaced module is replaced under both too.
+        """
         if not name:
             raise ValueError("Mixed-precision Linear must be a named child module")
-        parent, _, leaf = name.rpartition(".")
-        setattr(model.get_submodule(parent), leaf, module)
+        from .transforms.split_mixed_linear import replace_module
+
+        return replace_module(model, name, module, places)
 
     @staticmethod
     def _mixed_linear(
@@ -328,10 +367,31 @@ def _decoded(weight: Any) -> torch.Tensor:
     return weight
 
 
-def installed_weight(
+def check_one_entry_per_module(
+    modules: Mapping[str, nn.Module], assignments: Mapping[str, Any]
+) -> None:
+    """Refuse a plan that gives one module, listed under two names, two entries.
+
+    Either entry would silently replace the other in the module; a module
+    under two names takes one entry, listed under either name or both.
+    """
+    seen: dict[int, tuple[str, Any]] = {}
+    for name, entry in assignments.items():
+        module = modules.get(name)
+        if module is None:
+            continue
+        first, first_entry = seen.setdefault(id(module), (name, entry))
+        if first_entry is not entry:
+            raise ValueError(
+                f"module {first!r} is also listed as {name!r} with another plan "
+                "entry; a module under two names takes one entry"
+            )
+
+
+def installed(
     weight: QuantizedWeight, name: str, module: nn.Module
-) -> tuple[torch.Tensor, bool]:
-    """The dense weight :class:`WeightAssignmentAdapter` gives *module* for *weight*.
+) -> tuple[torch.Tensor | None, bool]:
+    """The dense weight :class:`WeightAssignmentAdapter` installs for *weight*.
 
     It packs *weight* exactly as the adapter does, a mixed one per bit width,
     and decodes the result, so the values are what the export ships. Where the
@@ -339,8 +399,11 @@ def installed_weight(
     does this. Nothing is logged or recorded.
 
     Returns:
-        ``(weight, packed)``; *packed* is false where any part fell back to
-        full precision.
+        ``(weight, packed)``; *weight* is ``None`` where the adapter installs
+        nothing (a destination returning ``None``: each module keeps its own
+        weight), and *packed* is false where any part fell back to full
+        precision. Paths with one plan entry share what is installed when
+        their modules are of one kind (all linears, or none, for a mixed entry).
     """
     weight = weight.on_scheme_device()
     if isinstance(weight.scheme, QSchemeGroup) and isinstance(module, nn.Linear):
@@ -362,10 +425,15 @@ def installed_weight(
         result = WeightAssignmentAdapter._materialize(weight, name)
     except (T2NErrorImpossibleQuantization, ValueError):
         return weight.dequantize(), False
-    if result is None:
-        # the adapter installs nothing: the module keeps the weight it has
-        return module.weight.detach(), True
-    return _decoded(result), True
+    return (None if result is None else _decoded(result)), True
+
+
+def installed_weight(
+    weight: QuantizedWeight, name: str, module: nn.Module
+) -> tuple[torch.Tensor, bool]:
+    """:func:`installed`, with *module*'s own weight where nothing is installed."""
+    dense, packed = installed(weight, name, module)
+    return (module.weight.detach() if dense is None else dense), packed
 
 
 class CompositeAdapter(ModuleQuantizationAdapter):
