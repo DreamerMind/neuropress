@@ -109,6 +109,9 @@ class MixedPrecisionModuleSpec(BaseModel):
     precision_nbits: list[int]
     has_bias: bool
     shares_branches_with: str | None = None
+    # Other names the module was replaced under; manifests written before
+    # this field replay at the module path only, as they were saved.
+    also_at: list[str] = []
 
 
 class MixedPrecisionSplitTransform(BaseModel):
@@ -412,7 +415,9 @@ def _replay_mixed_precision_split(
             precision_nbits=precision_nbits,
             bias=bias,
         )
-        _set_module(model, path, mpl)
+        # each name the adapter replaced it under, and no other
+        for name in (path, *spec.also_at):
+            _set_module(model, name, mpl)
 
 
 # ---------------------------------------------------------------------------

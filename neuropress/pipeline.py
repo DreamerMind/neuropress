@@ -58,6 +58,7 @@ class QuantizationPipeline:
         estimation_device: str | torch.device | None = None,
         collection_model: nn.Module | None = None,
         target_paths: set[str] | None = None,
+        refine_plan: Callable[[QuantizationPlan], None] | None = None,
     ) -> nn.Module:
         """Run the full pipeline and return the quantized model.
 
@@ -84,6 +85,9 @@ class QuantizationPipeline:
             collection_model: Optional inference view used for graph/statistics forwards.
                 It must preserve target module paths and their unadapted weights.
             target_paths: Optional estimator selection and assignment boundary.
+            refine_plan: Called with the plan after estimation and before the
+                adapter applies it; it may change the plan in place (the model
+                is on the estimation device then, with its weights unadapted).
             example_inputs: Optional single batch for graph building.
                 If *None*, the first element of *calibration_data* is used
                 and then replayed at the start of the collection pass. Unused
@@ -188,19 +192,29 @@ class QuantizationPipeline:
             )
 
             if target_paths is not None:
-                assigned = set(plan.weight_assignments) | set(plan.kept_float)
-                if assigned - target_paths or plan.activation_assignments:
-                    raise ValueError(
-                        "Estimator assignments escape the selected weight stage"
-                    )
-                if target_paths - assigned:
-                    raise ValueError(
-                        f"Stage targets not handled by estimator: {target_paths - assigned}"
-                    )
+                _check_stage(plan, target_paths, "Estimator")
+
+            # Set first, so a refiner that raises leaves this run's plan here.
+            self.last_plan = plan
+            if refine_plan is not None:
+                # The statistics are spent; free them before the refiner
+                # takes its own memory. This drops the last reference only if
+                # the estimator kept none (GPTQ drops its Hessians as it uses
+                # them); the GSQ tests check that it does.
+                del registry
+                # without a stage, the estimator's selection bounds the refiner
+                selected = (
+                    target_paths
+                    if target_paths is not None
+                    else set(plan.weight_assignments) | set(plan.kept_float)
+                )
+                activations = set(plan.activation_assignments)
+                refine_plan(plan)
+                # the estimator's activation assignments stand; a refiner adds none
+                _check_stage(plan, selected, "Refiner", activations)
 
             # -- Step 6: Adapt model (weight assignment + manifest + lowering) -------
             LOGGER.info("Step 6: Adapting model structure")
-            self.last_plan = plan
             self.recipe.adapter.apply(model, plan)
 
             from .t2n.model_io import attach_manifest
@@ -213,3 +227,23 @@ class QuantizationPipeline:
                 model.__neuropress_kernel_lowering__ = self.recipe.kernel_lowering
 
             return model
+
+
+def _check_stage(
+    plan: QuantizationPlan,
+    target_paths: set[str],
+    who: str,
+    activations: set[str] = frozenset(),
+) -> None:
+    """Refuse a plan that assigns outside the stage, or leaves a target out.
+
+    Activation assignments other than *activations* (those already allowed)
+    escape the weight stage too.
+    """
+    assigned = set(plan.weight_assignments) | set(plan.kept_float)
+    if assigned - target_paths or set(plan.activation_assignments) - activations:
+        raise ValueError(f"{who} assignments escape the selected weight stage")
+    if target_paths - assigned:
+        raise ValueError(
+            f"Stage targets not handled by {who.lower()}: {target_paths - assigned}"
+        )

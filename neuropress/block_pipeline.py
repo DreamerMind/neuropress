@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import importlib.metadata
+import inspect
 import json
+import logging
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import torch
 from torch import nn
@@ -22,6 +26,8 @@ from .pipeline import QuantizationPipeline
 from .plan import QuantizationPlan
 from .recipe_config import QuantizationRecipeConfig
 from .t2n.model_io import load_quantized_model, save_quantized_model
+
+LOGGER = logging.getLogger(__name__)
 
 # Leaves that hash identically across processes. Checkpointed streams are
 # reloaded with torch.load(weights_only=True), which accepts little more than
@@ -101,6 +107,153 @@ class BlockCalibrationResult:
     schedule: QuantizationSchedule | None = None
 
 
+class BlockRefiner(Protocol):
+    """Changes a stage's plan before it is applied, knowing the whole block.
+
+    Called once per stage, after the estimator and before the adapter, with
+    the block (stage targets still float, earlier stages adapted), the stage's
+    plan, the student-stream input batches on the host, a callable returning
+    the frozen float block on the forward device, and the forward device. It
+    edits the plan in place. :class:`~neuropress.gsq_refiner.GSQRefiner` is one.
+    Its ``fingerprint(name)`` (or ``fingerprint()``), if it defines one, or
+    else its ``repr`` enters the checkpoint fingerprint of block *name*, so it
+    must describe every setting that changes that block's result; the default
+    object repr is refused. A resumed block does not
+    call the refiner, so state it keeps (``GSQRefiner.history``) covers only
+    the blocks fitted in this process. An optional ``needs_teacher(name)``
+    returning ``False`` says the refiner fits nothing in block *name*, so the
+    float copy of that block is not taken for it.
+    """
+
+    def refine(
+        self,
+        block: nn.Module,
+        plan: QuantizationPlan,
+        batches: list[Any],
+        teacher: Callable[[], nn.Module],
+        *,
+        device: torch.device,
+        name: str = "",
+    ) -> None:
+        """Edit the stage's *plan* in place."""
+        ...
+
+
+def _refiner_hook(refiner: Any, hook: str, name: str) -> None:
+    """Call a refiner's optional ``start(name)`` or ``finish(name)``.
+
+    A refiner sees one stage at a time. ``start`` runs before a block's first
+    stage, ``finish`` after its last, where the refiner can tell that
+    something it was given never came up in any of them.
+    """
+    method = getattr(refiner, hook, None)
+    if callable(method):
+        method(name)
+
+
+def for_block(choice: Any, name: str, what: str) -> Any:
+    """*choice* for block *name*: itself, or the first pattern match of a mapping.
+
+    A mapping goes from block-name patterns (``fnmatch``) to per-block values,
+    for models whose blocks differ (hybrid attention, dense first layers of an
+    MoE). A block no pattern matches is refused rather than skipped.
+    """
+    if not isinstance(choice, Mapping):
+        return choice
+    for pattern, value in choice.items():
+        if fnmatch.fnmatchcase(name, pattern):
+            return value
+    raise ValueError(f"no {what} pattern matches block {name!r}: {list(choice)}")
+
+
+def _checked_stages(stages: Any) -> tuple[tuple[str, ...], ...]:
+    """*stages* as a tuple of tuples, refusing a malformed schedule."""
+    flat_paths = ValueError(
+        "stages is a tuple of stages, each a tuple of module paths "
+        '(stages=(("a", "b"),)), not a tuple of paths'
+    )
+    if isinstance(stages, str):
+        raise flat_paths
+    # materialized first, so that checking a one-shot iterable does not use it up
+    stages = tuple(stages)
+    if any(isinstance(s, str) for s in stages):
+        raise flat_paths
+    stages = tuple(tuple(stage) for stage in stages)
+    flat = [path for stage in stages for path in stage]
+    if not stages or not all(stages) or len(set(flat)) != len(flat):
+        raise ValueError("Stages must be nonempty with distinct module paths")
+    return stages
+
+
+def _estimator_targets(estimator: Any) -> list[str] | None:
+    """The targets a prepared estimator selects, or ``None`` if it cannot tell."""
+    declare = getattr(estimator, "declare_targets", None)
+    if callable(declare):
+        try:
+            return list(declare())
+        except NotImplementedError:
+            return None
+    members = getattr(estimator, "estimators", None)
+    if isinstance(members, list):  # CompositeEstimator
+        found = [_estimator_targets(member) for member in members]
+        if any(targets is None for targets in found):
+            return None
+        return [t for targets in found if targets is not None for t in targets]
+    targets = getattr(estimator, "_target_modules", None)
+    return list(targets) if isinstance(targets, dict) else None
+
+
+def _estimator_aliases(estimator: Any) -> dict[str, str]:
+    """Each path sharing a target's weight, mapped to that target.
+
+    The adapter quantizes an alias with its target and keeps them tied.
+    """
+    members = getattr(estimator, "estimators", None)
+    if isinstance(members, list):  # CompositeEstimator
+        return {
+            a: t for member in members for a, t in _estimator_aliases(member).items()
+        }
+    aliases = getattr(estimator, "_tied_aliases", None) or {}
+    return {alias: target for target, names in aliases.items() for alias in names}
+
+
+def _refiner_fingerprint(refiner: Any, name: str) -> str:
+    """What identifies a refiner's settings for block *name* across processes.
+
+    A ``fingerprint(name)`` (the name goes to a required positional
+    parameter) or ``fingerprint()`` method if it has one, else
+    its ``repr``; the default object repr holds a memory address, which would
+    make every checkpoint miss, so it is refused.
+    """
+    fingerprint = getattr(refiner, "fingerprint", None)
+    if callable(fingerprint):
+        try:
+            parameters = list(inspect.signature(fingerprint).parameters.values())
+        except (TypeError, ValueError):
+            parameters = []
+        # a parameter called name gets it by keyword (keyword-only included);
+        # otherwise only a required positional parameter receives it: an
+        # optional one (verbose=False) or *args was not written to take it
+        if any(
+            p.name == "name" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+            for p in parameters
+        ):
+            return str(fingerprint(name=name))
+        takes_name = any(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            and p.default is p.empty
+            for p in parameters
+        )
+        return str(fingerprint(name) if takes_name else fingerprint())
+    if type(refiner).__repr__ is object.__repr__:
+        raise ValueError(
+            f"{type(refiner).__name__} has no stable repr for checkpoint "
+            "fingerprints: give it a fingerprint() method or a __repr__ that "
+            "describes its settings (a dataclass has one)"
+        )
+    return repr(refiner)
+
+
 class BlockQuantizationPipeline:
     """Execute recipes one float block at a time, with optional teacher observations.
 
@@ -117,6 +270,15 @@ class BlockQuantizationPipeline:
     ``target_paths`` enables dependency stages within each block: collect and
     adapt independent targets together, then recollect for dependent targets.
     The trace requires a functional eval forward; teacher weights stay frozen.
+    ``stages`` gives the stages explicitly instead (block-relative module
+    paths, in order), with no trace and no dependency check. For models whose
+    blocks differ, it may map block-name patterns (``fnmatch``, first match
+    wins) to each block's stages; a block no pattern matches is refused, and
+    one mapped to ``()`` stays float.
+
+    ``refiner`` (a :class:`BlockRefiner`) may rewrite each stage's plan before
+    it is applied, for example to fit the codes to the float block's output.
+    It needs ``input_source='sequential'``.
     """
 
     def __init__(
@@ -130,6 +292,10 @@ class BlockQuantizationPipeline:
         run_id: str | None = None,
         inference_model: Callable[[nn.Module], nn.Module] | None = None,
         target_paths: tuple[str, ...] | None = None,
+        stages: tuple[tuple[str, ...], ...]
+        | Mapping[str, tuple[tuple[str, ...], ...]]
+        | None = None,
+        refiner: BlockRefiner | None = None,
     ) -> None:
         if input_source not in {"float", "sequential"}:
             raise ValueError("input_source must be float or sequential")
@@ -145,6 +311,23 @@ class BlockQuantizationPipeline:
             )
         if target_paths is not None and input_source != "sequential":
             raise ValueError("Dependency stages require input_source=sequential")
+        if stages is not None:
+            if target_paths is not None:
+                raise ValueError("Give either target_paths or stages")
+            if input_source != "sequential":
+                raise ValueError("Explicit stages require input_source=sequential")
+            if isinstance(stages, Mapping):
+                # per block-name pattern, for models whose blocks differ
+                if not stages:
+                    raise ValueError("Stages per block pattern need a pattern")
+                # () keeps a block float, its targets recorded in kept_float
+                stages = {p: _checked_stages(s) if s else () for p, s in stages.items()}
+            else:
+                stages = _checked_stages(stages)
+        if refiner is not None and input_source != "sequential":
+            raise ValueError("A refiner requires input_source=sequential")
+        self.stages = stages
+        self.refiner = refiner
         self.target_paths = tuple(target_paths) if target_paths is not None else None
         self.config = config
         self.input_source = input_source
@@ -184,6 +367,16 @@ class BlockQuantizationPipeline:
                 **(
                     {"target_paths": self.target_paths}
                     if self.target_paths is not None
+                    else {}
+                ),
+                **(
+                    {"stages": for_block(self.stages, name, "stages")}
+                    if self.stages is not None
+                    else {}
+                ),
+                **(
+                    {"refiner": _refiner_fingerprint(self.refiner, name)}
+                    if self.refiner is not None
                     else {}
                 ),
                 "run_id": self.run_id,
@@ -226,6 +419,64 @@ class BlockQuantizationPipeline:
             registry = StatisticsRegistry()
             registry.register_requests(estimator.declare_statistics())
             return registry.requires_pairing()
+
+    def _outside_stages(
+        self, model: nn.Module, explicit: tuple[tuple[str, ...], ...]
+    ) -> dict[str, str]:
+        """Estimator targets of *model* that no *explicit* stage covers.
+
+        They are not quantized; recorded in ``kept_float`` like every other
+        target left float, rather than dropped without a word.
+        """
+        estimator = self.config.build().param_estimator
+        estimator.prepare(model)
+        targets = _estimator_targets(estimator)
+        if targets is None:
+            LOGGER.warning(
+                "%s cannot list its targets: targets in no explicit stage stay "
+                "float without being recorded in kept_float",
+                type(estimator).__name__,
+            )
+            return {}
+        # Stages select by exact name (select_targets), so each stage path
+        # must be a target (or a tied alias of one), not a parent module.
+        aliases = _estimator_aliases(estimator)
+        covered = {path for stage in explicit for path in stage}
+        # A stage selects by exact name, so a target's tied aliases must be in
+        # its stage: alone, an alias collects nothing (the forward calls the
+        # target); left out, it stays float and the tie breaks.
+        stage_of = {path: i for i, stage in enumerate(explicit) for path in stage}
+        split = {
+            alias: target
+            for alias, target in sorted(aliases.items())
+            if (alias in stage_of or target in stage_of)
+            and stage_of.get(alias) != stage_of.get(target)
+        }
+        if split:
+            raise ValueError(
+                f"tied paths in different stages, or one in none: {split}; put "
+                "each alias in the stage of the target it shares a weight with"
+            )
+        unknown = covered - set(targets) - set(aliases)
+        if unknown:
+            raise ValueError(
+                f"stage paths that are not estimator targets: {sorted(unknown)}; "
+                "stages list the target modules themselves (mlp.down_proj, "
+                "not mlp), as paths of the block"
+            )
+        # With their aliases, as an estimator records a kept-float target.
+        outside = {
+            path: "in no explicit stage"
+            for path in [*targets, *(a for a, t in aliases.items() if t in targets)]
+            if path not in covered
+        }
+        if outside:
+            LOGGER.warning(
+                "%d estimator targets are in no explicit stage and stay float: %s",
+                len(outside),
+                sorted(outside),
+            )
+        return outside
 
     def _inference_view(self, model: nn.Module) -> nn.Module:
         """Return the module that statistics and the student forward observe."""
@@ -290,6 +541,9 @@ class BlockQuantizationPipeline:
         # returns to the host only where a copy is taken from it, and on
         # failure the finally clause brings back everything placed on a device.
         source = reference if self.input_source == "float" else student
+        explicit = (
+            for_block(self.stages, name, "stages") if self.stages is not None else None
+        )
         schedule = None
         teacher = None
         observed = None
@@ -299,12 +553,27 @@ class BlockQuantizationPipeline:
             assert teacher is not None
             return teacher.to(self.forward_device).eval()
 
+        def place_teacher_view() -> nn.Module:
+            # The refiner fits the inference view (``observed``), so its
+            # reference forward runs through the same view of the float block.
+            if teacher is None:
+                raise ValueError(
+                    f"the refiner asked for the float block of {name!r}, but its "
+                    "needs_teacher returned False for it"
+                )
+            return self._inference_view(teacher).to(self.forward_device).eval()
+
         try:
             reference_outputs = self._forward(model, reference)
             # Without target_paths the whole block is one stage that selects
             # every estimator target, exactly like a whole-model pipeline run.
             stages: tuple[tuple[str, ...] | None, ...] = (None,)
-            if self.target_paths is not None:
+            if explicit == ():
+                stages = ()  # a block mapped to no stages stays float
+            elif explicit is not None:
+                schedule = QuantizationSchedule(explicit)
+                stages = schedule.stages
+            elif self.target_paths is not None:
                 # Batches are compared on the host and only the traced ones
                 # cross to the forward device.
                 schedule = QuantizationSchedule.trace(
@@ -316,9 +585,20 @@ class BlockQuantizationPipeline:
             # and need a frozen copy, taken now (before stage one adapts
             # anything) but only if one of them will pair; it is copied in host
             # memory and reaches the forward device only for stages that pair.
-            if self._later_stages_pair(model, stages):
+            # A refiner compares with the float block at every stage; a block
+            # that runs no stages gives it nothing to refine.
+            refining = self.refiner is not None and bool(stages)
+            needs_teacher = getattr(self.refiner, "needs_teacher", None)
+            refiner_teacher = refining and (
+                not callable(needs_teacher) or bool(needs_teacher(name))
+            )
+            if refiner_teacher or self._later_stages_pair(model, stages):
                 model.cpu()
                 teacher = copy.deepcopy(model)
+            if explicit is not None:
+                plan.kept_float.update(self._outside_stages(model, explicit))
+            if refining:
+                _refiner_hook(self.refiner, "start", name)
             for index, stage in enumerate(stages):
                 observed = self._inference_view(model)
                 observed.to(self.forward_device).eval()
@@ -336,6 +616,20 @@ class BlockQuantizationPipeline:
                     estimation_device=self.estimation_device,
                     collection_model=observed,
                     target_paths=set(stage) if stage is not None else None,
+                    refine_plan=(
+                        partial(
+                            # the view: the raw block may hold packed weights
+                            # from earlier stages that only the view forwards
+                            self.refiner.refine,
+                            observed,
+                            batches=source,
+                            teacher=place_teacher_view,
+                            device=self.forward_device,
+                            name=name,
+                        )
+                        if self.refiner is not None
+                        else None
+                    ),
                 )
                 plan.kept_float.update(pipeline.last_plan.kept_float)
                 # A separate inference view is rebuilt for the next stage, so
@@ -343,6 +637,8 @@ class BlockQuantizationPipeline:
                 observed = None
                 if teacher is not None:
                     teacher.cpu()
+            if refining:
+                _refiner_hook(self.refiner, "finish", name)
             observed = self._inference_view(model)
             student_outputs = self._forward(observed, student)
             observed = None

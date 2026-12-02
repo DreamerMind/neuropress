@@ -328,3 +328,18 @@ def test_apply_split_non_linear_raises():
     assignments = _fake_assignments([4, 2], group_size=16)
     with pytest.raises(TypeError, match=r"nn\.Linear"):
         apply_split_to_model(model, {"0": assignments}, group_size=16)
+
+
+def test_apply_split_replaces_a_module_under_every_name():
+    from neuropress.t2n.model_io import QuantizationManifest
+
+    model = _TwoLayerModel()
+    model.alias = model.fc1
+    model.__neuropress_manifest__ = QuantizationManifest()
+    assignments = _fake_assignments([4, 2, 4, 2], group_size=16)
+    apply_split_to_model(model, {"fc1": assignments, "alias": assignments}, 16)
+    assert isinstance(model.fc1, MixedPrecisionLinear)
+    assert model.alias is model.fc1
+    (transform,) = model.__neuropress_manifest__.transforms
+    assert list(transform.modules) == ["fc1"]
+    assert transform.modules["fc1"].also_at == ["alias"]
